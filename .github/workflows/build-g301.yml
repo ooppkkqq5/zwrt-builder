@@ -1,0 +1,64 @@
+name: Build ZWRT for ZTE G301
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build-g301.yml"
+      - "config/**"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 720
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            ccache cmake cpio curl device-tree-compiler fastjar flex gawk gettext gcc-multilib g++-multilib \
+            git gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev \
+            libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libreadline-dev libssl-dev libtool \
+            libyaml-dev libz-dev lzma ninja-build p7zip-full patchelf perl python3-pip \
+            python3-ply python3-docutils python3-setuptools re2c rsync scons squashfs-tools subversion \
+            swig texinfo unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: Clone ZWRT
+        run: |
+          git clone --depth 1 -b next https://github.com/liangxyz/ZWRT.git ZWRT
+
+      - name: Apply device config
+        run: |
+          cd ZWRT
+          cat $GITHUB_WORKSPACE/config/g301.config > .config
+          make defconfig || true
+          printf 'CONFIG_TARGET_zte=y\nCONFIG_TARGET_zte_zx279133=y\nCONFIG_TARGET_zte_zx279133_DEVICE_zte_g301=y\n' > .config
+          make defconfig
+
+      - name: Download packages
+        run: |
+          cd ZWRT
+          make download -j$(nproc)
+          find dl -size -1024c -ls | head -5 || true
+
+      - name: Build firmware
+        run: |
+          cd ZWRT
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-g301-firmware
+          path: ZWRT/bin/targets/zte/zx279133/
+          retention-days: 14
+          if-no-files-found: error
