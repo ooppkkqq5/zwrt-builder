@@ -40,8 +40,10 @@ jobs:
       - name: Prepare G301 config
         run: |
           cd ZWRT
-          printf 'CONFIG_TARGET_zte=y\nCONFIG_TARGET_zte_zx279133=y\nCONFIG_TARGET_zte_zx279133_DEVICE_zte_g301=y\n' > .config
+          cat $GITHUB_WORKSPACE/config/g301.config > .config
+          printf 'CONFIG_TARGET_zte=y\nCONFIG_TARGET_zte_zx279133=y\nCONFIG_TARGET_zte_zx279133_DEVICE_zte_g301=y\n' >> .config
           make defconfig
+          grep -E "CONFIG_PACKAGE_luci=|CONFIG_LUCI_LANG" .config || echo "WARN: luci not in config!"
 
       - name: Cache toolchain & feeds
         uses: actions/cache@v4
