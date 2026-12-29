@@ -37,13 +37,20 @@ jobs:
         run: |
           git clone --depth 1 -b next https://github.com/liangxyz/ZWRT.git ZWRT
 
+      - name: Install feeds (luci included)
+        run: |
+          cd ZWRT
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
       - name: Prepare G301 config
         run: |
           cd ZWRT
           cat $GITHUB_WORKSPACE/config/g301.config > .config
           printf 'CONFIG_TARGET_zte=y\nCONFIG_TARGET_zte_zx279133=y\nCONFIG_TARGET_zte_zx279133_DEVICE_zte_g301=y\n' >> .config
           make defconfig
-          grep -E "CONFIG_PACKAGE_luci=|CONFIG_LUCI_LANG" .config || echo "WARN: luci not in config!"
+          test "$(grep -c 'CONFIG_PACKAGE_luci=y' .config)" -gt 0 || { echo "LUCI_CONFIG_FAILED"; exit 1; }
+          echo "--- luci config verified ---"
 
       - name: Cache toolchain & feeds
         uses: actions/cache@v4
@@ -52,6 +59,7 @@ jobs:
             ZWRT/staging_dir
             ZWRT/build_dir
             ZWRT/dl
+            ZWRT/feeds
           key: zwrt-g301-${{ hashFiles('.github/workflows/build-g301.yml') }}
           restore-keys: zwrt-g301-
 
