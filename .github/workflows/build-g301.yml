@@ -11,6 +11,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 720
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -32,33 +33,47 @@ jobs:
             python3-ply python3-docutils python3-setuptools re2c rsync scons squashfs-tools subversion \
             swig texinfo unzip vim wget xmlto xxd zlib1g-dev zstd
 
-      - name: Clone ZWRT
+      - name: Clone ZWRT upstream
         run: |
           git clone --depth 1 -b next https://github.com/liangxyz/ZWRT.git ZWRT
 
-      - name: Apply device config
+      - name: Prepare G301 config
         run: |
           cd ZWRT
-          cat $GITHUB_WORKSPACE/config/g301.config > .config
-          make defconfig || true
           printf 'CONFIG_TARGET_zte=y\nCONFIG_TARGET_zte_zx279133=y\nCONFIG_TARGET_zte_zx279133_DEVICE_zte_g301=y\n' > .config
           make defconfig
+
+      - name: Cache toolchain & feeds
+        uses: actions/cache@v4
+        with:
+          path: |
+            ZWRT/staging_dir
+            ZWRT/build_dir
+            ZWRT/dl
+          key: zwrt-g301-${{ hashFiles('.github/workflows/build-g301.yml') }}
+          restore-keys: zwrt-g301-
 
       - name: Download packages
         run: |
           cd ZWRT
           make download -j$(nproc)
-          find dl -size -1024c -ls | head -5 || true
+          find dl -size -1024c -exec ls -l {} \;
 
       - name: Build firmware
         run: |
           cd ZWRT
           make -j$(nproc) || make -j1 V=s
 
+      - name: Collect firmware artifacts
+        run: |
+          mkdir -p artifacts
+          cp ZWRT/bin/targets/zte/zx279133/*zte_g301-* artifacts/ 2>/dev/null || true
+          ls -lh artifacts/
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: zwrt-g301-firmware
-          path: ZWRT/bin/targets/zte/zx279133/
+          path: artifacts/
           retention-days: 14
           if-no-files-found: error
