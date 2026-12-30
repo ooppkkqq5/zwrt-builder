@@ -38,7 +38,7 @@ jobs:
 
       - name: Clone FerroOS
         run: |
-          git clone --depth 1 https://github.com/Heroicus/FerroOS.git FerroOS
+          git clone --depth 1 --branch v6.1.5 https://github.com/Heroicus/FerroOS.git FerroOS
 
       - name: Apply G301 port files
         run: |
