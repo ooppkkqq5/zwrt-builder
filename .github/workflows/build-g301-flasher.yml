@@ -1,0 +1,105 @@
+name: Build ZWRT G301 FLASHER (whole-flash mtd0)
+
+# 目的：一次性刷机辅助构建。
+# 相比正式版两处差异：
+#   1. G301 DTS 删除 partitions-only 属性（不再隐藏整片 master）
+#   2. 开启 CONFIG_MTD_PARTITIONED_MASTER（mtd0=整片256MB，mtd1+ 为子分区）
+# 效果 = 原厂 ZTE /proc/mtd 形态，Syzygy 安装器几何检查可通过。
+# 只取 initramfs 用于内存试跑安装器；最终持久化仍用已验证的正式版 sysupgrade.bin。
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 720
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/lib/.ghcup || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            ccache cmake cpio curl device-tree-compiler fastjar flex gawk gettext gcc-multilib g++-multilib \
+            git gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev \
+            libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libreadline-dev libssl-dev libtool \
+            libyaml-dev libz-dev lzma ninja-build patchelf perl python3-pip \
+            python3-ply python3-docutils python3-setuptools re2c rsync scons squashfs-tools subversion \
+            swig texinfo unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: Clone ZWRT upstream
+        run: |
+          git clone --depth 1 -b next https://github.com/liangxyz/ZWRT.git ZWRT
+
+      - name: Install feeds (luci included)
+        run: |
+          cd ZWRT
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Patch G301 DTS (remove partitions-only)
+        run: |
+          cd ZWRT/target/linux/zte/files/arch/arm64/boot/dts/zte
+          grep -n 'partitions-only' zx279132-zte-g301.dts || true
+          sed -i '/^[[:space:]]*partitions-only;$/d' zx279132-zte-g301.dts
+          if grep -q '^[[:space:]]*partitions-only;' zx279132-zte-g301.dts; then \
+            echo "DTS_PATCH_FAILED"; exit 1; \
+          fi
+          echo "--- patched OK, partitions-only removed ---"
+          grep -n 'partitions' zx279132-zte-g301.dts | head -20
+
+      - name: Prepare G301 flasher config
+        run: |
+          cd ZWRT
+          cat $GITHUB_WORKSPACE/config/g301.config > .config
+          printf 'CONFIG_TARGET_zte=y\nCONFIG_TARGET_zte_zx279133=y\nCONFIG_TARGET_zte_zx279133_DEVICE_zte_g301=y\n' >> .config
+          printf 'CONFIG_MTD_PARTITIONED_MASTER=y\n' >> .config
+          make defconfig
+          test "$(grep -c 'CONFIG_PACKAGE_luci=y' .config)" -gt 0 || { echo "LUCI_CONFIG_FAILED"; exit 1; }
+          grep 'MTD_PARTITIONED_MASTER' .config || { echo "PARTITIONED_MASTER_NOT_SET"; exit 1; }
+          echo "--- config verified ---"
+
+      - name: Cache toolchain & feeds
+        uses: actions/cache@v4
+        with:
+          path: |
+            ZWRT/staging_dir
+            ZWRT/build_dir
+            ZWRT/dl
+            ZWRT/feeds
+          key: zwrt-g301-${{ hashFiles('.github/workflows/build-g301.yml') }}
+          restore-keys: zwrt-g301-
+
+      - name: Download packages
+        run: |
+          cd ZWRT
+          make download -j$(nproc)
+          find dl -size -1024c -exec ls -l {} \;
+
+      - name: Build firmware
+        run: |
+          cd ZWRT
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Collect initramfs only
+        run: |
+          mkdir -p artifacts
+          cp ZWRT/bin/targets/zte/zx279133/*zte_g301-initramfs.itb artifacts/ 2>/dev/null || { echo "NO_INITRAMFS"; ls -R ZWRT/bin/targets/zte/zx279133/ | head -40; exit 1; }
+          ls -lh artifacts/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-g301-flasher
+          path: artifacts/
+          retention-days: 7
+          if-no-files-found: error
