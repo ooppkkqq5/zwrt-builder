@@ -1,0 +1,84 @@
+name: Build FerroOS G7615 (ZX279132)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 720
+    env:
+      ZWRT_BUILD_ID: ferroos-g7615-20261230
+
+    steps:
+      - name: Checkout builder repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/lib/.ghcup || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            ccache cmake cpio curl device-tree-compiler fastjar flex gawk gettext gcc-multilib g++-multilib \
+            git gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev \
+            libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libreadline-dev libssl-dev libtool \
+            libyaml-dev libz-dev lzma ninja-build patchelf perl python3-pip \
+            python3-ply python3-docutils python3-setuptools re2c rsync scons squashfs-tools subversion \
+            swig texinfo unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: Clone FerroOS
+        run: |
+          git clone --depth 1 https://github.com/Heroicus/FerroOS.git FerroOS
+
+      - name: Feeds update/install
+        run: |
+          cd FerroOS
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Prepare build config
+        run: |
+          cd FerroOS
+          test -f configs/ferroos-g7615-132.defconfig
+          for prep in tools/g100s-17n3/prepare-cpufreq.sh tools/g100s-17n3/prepare-ttyd.sh tools/g100s-17n3/prepare-ddns.sh; do
+            [ -x "$prep" ] && "$prep" || true
+          done
+          if [ -f scripts/zwrt/prepare-ksmbd.py ]; then
+            python3 -B scripts/zwrt/prepare-ksmbd.py --root "$PWD"
+          fi
+          go_root="$(go env GOROOT)"
+          printf 'CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT="%s"\n' "$go_root" > "$RUNNER_TEMP/go.config"
+          cat configs/ferroos-g7615-132.defconfig "$RUNNER_TEMP/go.config" > .config
+          make defconfig
+          grep -q 'CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615=y' .config || { echo "G7615 DEVICE NOT ENABLED"; exit 1; }
+          echo "--- defconfig OK ---"
+
+      - name: Download packages
+        run: |
+          cd FerroOS
+          make -j4 download
+
+      - name: Build firmware
+        run: |
+          cd FerroOS
+          make -j4 ZWRT_BUILD_ID="$ZWRT_BUILD_ID" || make -j1 V=s ZWRT_BUILD_ID="$ZWRT_BUILD_ID"
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p artifacts
+          ls -la FerroOS/bin/targets/zte/zx279133/ | head -60
+          cp FerroOS/bin/targets/zte/zx279133/*g7615* artifacts/ 2>/dev/null || true
+          ls -lh artifacts/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ferroos-g7615
+          path: artifacts/
+          retention-days: 7
+          if-no-files-found: error
