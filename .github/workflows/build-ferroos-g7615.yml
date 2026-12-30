@@ -8,7 +8,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 720
     env:
-      ZWRT_BUILD_ID: ferroos-g7615-20261230
+      ZWRT_BUILD_ID: ${{ github.sha }}
 
     steps:
       - name: Checkout builder repo
