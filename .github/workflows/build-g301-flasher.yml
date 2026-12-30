@@ -46,7 +46,7 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Patch G301 DTS (remove partitions-only)
+      - name: Patch G301 DTS (remove partitions-only + u-boot read-only)
         run: |
           cd ZWRT/target/linux/zte/files/arch/arm64/boot/dts/zte
           grep -n 'partitions-only' zx279132-zte-g301.dts || true
@@ -54,8 +54,19 @@ jobs:
           if grep -q '^[[:space:]]*partitions-only;' zx279132-zte-g301.dts; then \
             echo "DTS_PATCH_FAILED"; exit 1; \
           fi
-          echo "--- patched OK, partitions-only removed ---"
-          grep -n 'partitions' zx279132-zte-g301.dts | head -20
+          python3 - <<'PY'
+          import re
+          p = 'zx279132-zte-g301.dts'
+          s = open(p).read()
+          new, n = re.subn(
+              r'(partition@0\s*\{\s*\n\s*label\s*=\s*"u-boot";\s*\n\s*reg\s*=\s*<0x00000000\s+0x00300000>;\s*\n)\s*read-only;\s*\n',
+              r'\1', s)
+          assert n == 1, f"u-boot read-only patch failed: n={n}"
+          open(p, 'w').write(new)
+          print("u-boot read-only removed")
+          PY
+          grep -n -A3 'label = "u-boot"' zx279132-zte-g301.dts
+          echo "--- dts patched OK ---"
 
       - name: Enable whole-flash master in kernel config
         run: |
