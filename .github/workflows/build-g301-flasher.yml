@@ -57,15 +57,29 @@ jobs:
           echo "--- patched OK, partitions-only removed ---"
           grep -n 'partitions' zx279132-zte-g301.dts | head -20
 
+      - name: Enable whole-flash master in kernel config
+        run: |
+          cd ZWRT
+          # CONFIG_MTD_PARTITIONED_MASTER 是内核符号，须改 target kernel config，不能放顶层 .config
+          CFG=target/linux/zte/zx279133/config-7.3
+          if grep -q '^# CONFIG_MTD_PARTITIONED_MASTER is not set' $CFG; then
+            sed -i 's/^# CONFIG_MTD_PARTITIONED_MASTER is not set/CONFIG_MTD_PARTITIONED_MASTER=y/' $CFG
+          elif grep -q '^CONFIG_MTD_PARTITIONED_MASTER' $CFG; then
+            sed -i 's/^CONFIG_MTD_PARTITIONED_MASTER.*/CONFIG_MTD_PARTITIONED_MASTER=y/' $CFG
+          else
+            echo 'CONFIG_MTD_PARTITIONED_MASTER=y' >> $CFG
+          fi
+          grep -n 'MTD_PARTITIONED_MASTER' $CFG
+          grep -q '^CONFIG_MTD_PARTITIONED_MASTER=y' $CFG || { echo "KERNEL_CFG_PATCH_FAILED"; exit 1; }
+          echo "--- kernel config patched ---"
+
       - name: Prepare G301 flasher config
         run: |
           cd ZWRT
           cat $GITHUB_WORKSPACE/config/g301.config > .config
           printf 'CONFIG_TARGET_zte=y\nCONFIG_TARGET_zte_zx279133=y\nCONFIG_TARGET_zte_zx279133_DEVICE_zte_g301=y\n' >> .config
-          printf 'CONFIG_MTD_PARTITIONED_MASTER=y\n' >> .config
           make defconfig
           test "$(grep -c 'CONFIG_PACKAGE_luci=y' .config)" -gt 0 || { echo "LUCI_CONFIG_FAILED"; exit 1; }
-          grep 'MTD_PARTITIONED_MASTER' .config || { echo "PARTITIONED_MASTER_NOT_SET"; exit 1; }
           echo "--- config verified ---"
 
       - name: Cache toolchain & feeds
