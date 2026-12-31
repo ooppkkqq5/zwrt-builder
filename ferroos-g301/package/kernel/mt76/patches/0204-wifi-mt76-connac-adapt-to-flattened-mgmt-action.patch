@@ -1,0 +1,27 @@
+From: FerroOS ZX279132 build fixes
+Subject: [PATCH] wifi: mt76: connac: adapt to flattened ieee80211_mgmt action struct
+
+backports 7.2 restructured `struct ieee80211_mgmt`'s action union:
+`mgmt->u.action.u.<cat>.<field>` became `mgmt->u.action.<field>` and
+`IEEE80211_MIN_ACTION_SIZE` became a macro that takes the trailing
+category field name. Adapt the ADDBA detection in mt76_connac2 txwi
+the same way upstream mt76 8ff5a5a1 does, so the 39c960c3 snapshot
+keeps building against the new mac80211 headers.
+
+Build-compat shim only; runtime behaviour is unchanged.
+
+--- a/mt76_connac_mac.c
++++ b/mt76_connac_mac.c
+@@ -413,9 +413,9 @@
+ 	u32 val;
+ 
+ 	if (ieee80211_is_action(fc) &&
+-	    skb->len >= IEEE80211_MIN_ACTION_SIZE + 1 &&
++	    skb->len >= IEEE80211_MIN_ACTION_SIZE(addba_req.capab) &&
+ 	    mgmt->u.action.category == WLAN_CATEGORY_BACK &&
+-	    mgmt->u.action.u.addba_req.action_code == WLAN_ACTION_ADDBA_REQ) {
+-		u16 capab = le16_to_cpu(mgmt->u.action.u.addba_req.capab);
++	    mgmt->u.action.action_code == WLAN_ACTION_ADDBA_REQ) {
++		u16 capab = le16_to_cpu(mgmt->u.action.addba_req.capab);
+ 
+ 		txwi[5] |= cpu_to_le32(MT_TXD5_ADD_BA);
