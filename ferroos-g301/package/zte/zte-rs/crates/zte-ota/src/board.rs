@@ -541,6 +541,7 @@ pub fn board_display_label(board: &str) -> &'static str {
         "zte,f7715tv3" => "ZTE F7715TV3 (256M)",
         "zte,g7615" => "ZTE ZXHN G7615 (ZX279132)",
         "zte,g7615a" => "ZTE ZXHN G7615A (ZX279132)",
+        "zte,g301" => "ZTE ZXHN G301 (ZX279132)",
         "bananapi,bpi-r4" => "Banana Pi BPI-R4 (MT7988A)",
         "bananapi,bpi-r4-poe" => "Banana Pi BPI-R4 PoE 2.5GE (MT7988A)",
         "glinet,gl-mt6000" => "GL.iNet GL-MT6000 Flint 2 (MT7986A)",
