@@ -1,0 +1,23 @@
+From: FerroOS ZX279132 build fixes
+Subject: [PATCH] wifi: mt76: mt7915: adapt FILS discovery template getters to link-aware mac80211 API
+
+backports 7.2 added a link_id argument to ieee80211_get_fils_discovery_tmpl()
+and ieee80211_get_unsol_bcast_probe_resp_tmpl(). Pass 0 (deflink), matching
+upstream mt76 8ff5a5a1. Build-compat shim for the 39c960c3 snapshot.
+
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -1982,11 +1982,11 @@
+ 	bcn = (struct bss_info_bcn *)tlv;
+ 	bcn->enable = true;
+ 
+ 	if (changed & BSS_CHANGED_FILS_DISCOVERY) {
+ 		interval = vif->bss_conf.fils_discovery.max_interval;
+-		skb = ieee80211_get_fils_discovery_tmpl(hw, vif);
++		skb = ieee80211_get_fils_discovery_tmpl(hw, vif, 0);
+ 	} else if (changed & BSS_CHANGED_UNSOL_BCAST_PROBE_RESP &&
+ 		   vif->bss_conf.unsol_bcast_probe_resp_interval) {
+ 		interval = vif->bss_conf.unsol_bcast_probe_resp_interval;
+-		skb = ieee80211_get_unsol_bcast_probe_resp_tmpl(hw, vif);
++		skb = ieee80211_get_unsol_bcast_probe_resp_tmpl(hw, vif, 0);
+ 	}
