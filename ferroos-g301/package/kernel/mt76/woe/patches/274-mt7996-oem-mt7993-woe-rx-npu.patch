@@ -1,0 +1,784 @@
+From: FerroOS <dev@openwrt.org>
+Subject: [PATCH] wifi: mt7996: enable MT7993 HW RRO 3.1 WOE RX NPU offload (D-16c)
+
+Wire MT7993 HW RRO 3.1 unified rxdmad_c to the ZX279133 WOE RX NPU
+datapath (D-16c) with automatic clean fallback to standalone host RRO RX
+(patch 271) when zte_woe_rx=0 or binding fails:
+- mt76.h & dma.c: add 16B cacheline-isolated headroom tag (magic 0x574f4552)
+  on MT_RXQ_RRO_BAND0/1 when q->buf_offset >= L1_CACHE_BYTES (64B), verify
+  32-bit DMA PA, fix dma_sync_single_for_cpu() length to
+  SKB_WITH_OVERHEAD(q->buf_size) - q->buf_offset, and pass data + q->buf_offset
+  to drv->rx_check() so host fallback remains safe.
+- mt7996/init.c & mt7996/dma.c: restore 16B coherent EMI CIDX/DIDX buffers
+  and 0xa6f0/0xa6f4 + 0xa604=0x4c when zte_woe_rx is active (preserving
+  271 direct MMIO 0xa604=0x40 when zte_woe_rx=0), reserve 64B headroom on
+  RRO_BAND0/1 and RRO_RXDMAD_C, bind rxdmad_c to dedicated doorbell NAPI
+  mt7996_zte_woe_rxdmad_c_poll(), integrate L1 SER part1/drain_idm/part2,
+  and fix rmmod ordering so mt7996_rro_msdu_page_map_free() runs strictly
+  before mt76_dma_cleanup() (page_pool_destroy()).
+- mt7996/mcu.c, mac.c, main.c & debugfs.c: parse UNI_ALL_STA_TXRX_RATE RX
+  fields into wcid->rx_rate, refresh wcid->last_active and sta_poll_list on
+  UNI_ALL_STA_TXRX_MSDU_COUNT (polling WTBL RSSI in mac_work even on
+  uplink-only traffic), fill NL80211_STA_INFO_INACTIVE_TIME / RX_BITRATE /
+  RX_PACKETS / RX_BYTES64 / SIGNAL in sta_statistics() and link_sta_statistics(),
+  clear MLO TA aliases on STA removal, and expose /debug/ieee80211/phy0/mt76/woe_rx.
+
+---
+--- a/dma.c
++++ b/dma.c
+@@ -299,6 +299,22 @@
+ 		ctrl |= MT_DMA_CTL_TO_HOST;
+ 
+ 		txwi->qid = q - dev->q_rx;
++
++#ifdef CONFIG_MT7996_ZTE_WOE
++		if (mt76_queue_is_wed_rro_data(q) &&
++		    q->buf_offset >= L1_CACHE_BYTES) {
++			struct mt76_zte_woe_rx_tag *tag = data;
++
++			BUILD_BUG_ON(sizeof(*tag) != 16);
++			BUILD_BUG_ON(sizeof(*tag) > L1_CACHE_BYTES);
++			tag->rx_token_id = rx_token;
++			tag->qid = txwi->qid;
++			tag->flags = 0;
++			tag->pad = 0;
++			WRITE_ONCE(tag->magic, MT76_ZTE_WOE_RX_TAG_MAGIC);
++			smp_wmb();
++		}
++#endif
+ 	}
+ 
+ 	if (mt76_queue_is_wed_rro_msdu_pg(q) &&
+@@ -505,8 +521,15 @@
+ 		return ERR_PTR(-EAGAIN);
+ 
+ 	q = &dev->q_rx[t->qid];
++#ifdef CONFIG_MT7996_ZTE_WOE
++	if (q->buf_offset >= L1_CACHE_BYTES && t->ptr) {
++		struct mt76_zte_woe_rx_tag *tag = t->ptr;
++
++		WRITE_ONCE(tag->magic, 0);
++	}
++#endif
+ 	dma_sync_single_for_cpu(dev->dma_dev, t->dma_addr,
+-				SKB_WITH_OVERHEAD(q->buf_size),
++				SKB_WITH_OVERHEAD(q->buf_size) - q->buf_offset,
+ 				page_pool_get_dma_dir(q->page_pool));
+ 
+ 	if (len)
+@@ -844,6 +867,17 @@
+ 
+ 		qbuf.addr = page_pool_get_dma_addr(virt_to_head_page(buf)) +
+ 			    offset + q->buf_offset;
++#ifdef CONFIG_MT7996_ZTE_WOE
++		if (mt76_queue_is_wed_rro_data(q) &&
++		    q->buf_offset >= L1_CACHE_BYTES &&
++		    unlikely(upper_32_bits(qbuf.addr))) {
++			dev_warn_once(dev->dev,
++				      "WOE RX RRO DMA addr >32b: %pad\n",
++				      &qbuf.addr);
++			mt76_put_page_pool_buf(buf, allow_direct);
++			break;
++		}
++#endif
+ done:
+ 		qbuf.len = len - q->buf_offset;
+ 		qbuf.skip_unmap = false;
+@@ -1113,7 +1147,7 @@
+ 		}
+ 
+ 		if (!more && dev->drv->rx_check &&
+-		    !(dev->drv->rx_check(dev, data, len)))
++		    !(dev->drv->rx_check(dev, data + q->buf_offset, len)))
+ 			goto free_frag;
+ 
+ 		skb = napi_build_skb(data, q->buf_size);
+--- a/mt76.h
++++ b/mt76.h
+@@ -400,6 +400,8 @@
+ 	int inactive_count;
+ 
+ 	struct rate_info rate;
++	struct rate_info rx_rate;
++	unsigned long last_active;
+ 	unsigned long ampdu_state;
+ 
+ 	u16 idx;
+@@ -2058,6 +2060,16 @@
+ }
+ 
+ #ifdef CONFIG_MT7996_ZTE_WOE
++#define MT76_ZTE_WOE_RX_TAG_MAGIC	0x574f4552U
++
++struct mt76_zte_woe_rx_tag {
++	u32 magic;
++	u16 rx_token_id;
++	u8 qid;
++	u8 flags;
++	u64 pad;
++};
++
+ struct mt76_zte_woe_ops {
+ 	bool (*tx_sync_idx)(struct mt76_dev *dev, struct mt76_queue *q);
+ 	bool (*tx_has_space)(struct mt76_dev *dev, struct mt76_queue *q);
+--- a/mt7996/debugfs.c
++++ b/mt7996/debugfs.c
+@@ -1080,6 +1080,15 @@
+ 	return 0;
+ }
+ DEFINE_SHOW_ATTRIBUTE(mt7996_woe_drop);
++
++static int mt7996_woe_rx_show(struct seq_file *s, void *data)
++{
++	struct mt7996_dev *dev = s->private;
++
++	mt7996_zte_woe_rx_debugfs_show(dev, s);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(mt7996_woe_rx);
+ 
+ static int mt7996_woe_rate_show(struct seq_file *s, void *data)
+ {
+@@ -1183,6 +1192,9 @@
+ 	if (is_mt7990(&dev->mt76))
+ 		debugfs_create_file("woe_rate", 0400, dir, dev,
+ 				    &mt7996_woe_rate_fops);
++	if (is_mt7990(&dev->mt76))
++		debugfs_create_file("woe_rx", 0400, dir, dev,
++				    &mt7996_woe_rx_fops);
+ 	debugfs_create_file("sys_recovery", 0600, dir, dev,
+ 			    &mt7996_sys_recovery_ops);
+ 	debugfs_create_file("fw_debug_wm", 0600, dir, dev, &fops_fw_debug_wm);
+--- a/mt7996/dma.c
++++ b/mt7996/dma.c
+@@ -539,16 +539,23 @@
+ 	int ret;
+ 
+ 	if (dev->mt76.hwrro_mode == MT76_HWRRO_V3_1) {
++		u32 rxdmad_buf_sz = MT7996_RX_BUF_SIZE;
++
+ 		/* rxdmad_c */
+ 		mdev->q_rx[MT_RXQ_RRO_RXDMAD_C].flags = MT_WED_RRO_Q_RXDMAD_C;
+ 		if (mtk_wed_device_active(&mdev->mmio.wed))
+ 			mdev->q_rx[MT_RXQ_RRO_RXDMAD_C].wed = &mdev->mmio.wed;
+-		else if (!mt76_npu_device_active(&dev->mt76) && !is_mt7990(mdev))
++		else if (!mt76_npu_device_active(&dev->mt76) &&
++			 (!is_mt7990(mdev) || mt7996_zte_woe_rx_use_emi(dev)))
+ 			mdev->q_rx[MT_RXQ_RRO_RXDMAD_C].flags |= MT_QFLAG_EMI_EN;
++		if (mt7996_zte_woe_rx_use_emi(dev)) {
++			mdev->q_rx[MT_RXQ_RRO_RXDMAD_C].buf_offset = L1_CACHE_BYTES;
++			rxdmad_buf_sz += L1_CACHE_BYTES;
++		}
+ 		ret = mt76_queue_alloc(dev, &mdev->q_rx[MT_RXQ_RRO_RXDMAD_C],
+ 				       MT_RXQ_ID(MT_RXQ_RRO_RXDMAD_C),
+ 				       MT7996_RX_RING_SIZE,
+-				       MT7996_RX_BUF_SIZE,
++				       rxdmad_buf_sz,
+ 				       MT_RXQ_RRO_AP_RING_BASE);
+ 		if (ret)
+ 			return ret;
+@@ -662,8 +669,12 @@
+ 
+ 	mt76_queue_rx_init(dev, MT_RXQ_RRO_BAND0, mt76_dma_rx_poll);
+ 	if (dev->mt76.hwrro_mode == MT76_HWRRO_V3_1) {
+-		mt76_queue_rx_init(dev, MT_RXQ_RRO_RXDMAD_C,
+-				   mt76_dma_rx_poll);
++		if (mt7996_zte_woe_rx_start(dev))
++			mt76_queue_rx_init(dev, MT_RXQ_RRO_RXDMAD_C,
++					   mt7996_zte_woe_rxdmad_c_poll);
++		else
++			mt76_queue_rx_init(dev, MT_RXQ_RRO_RXDMAD_C,
++					   mt76_dma_rx_poll);
+ 	} else {
+ 		mt76_queue_rx_init(dev, MT_RXQ_RRO_IND,
+ 				   mt76_dma_rx_poll);
+@@ -873,6 +884,12 @@
+ 	}
+ 
+ 	if (mt7996_has_hwrro(dev)) {
++		u32 rro_buf_sz = MT7996_RX_BUF_SIZE;
++
++		if (mt7996_zte_woe_rx_use_emi(dev)) {
++			dev->mt76.q_rx[MT_RXQ_RRO_BAND0].buf_offset = L1_CACHE_BYTES;
++			rro_buf_sz += L1_CACHE_BYTES;
++		}
+ 		/* rx rro data queue for band0 */
+ 		dev->mt76.q_rx[MT_RXQ_RRO_BAND0].flags =
+ 			MT_WED_RRO_Q_DATA(0) | MT_QFLAG_WED_RRO_EN;
+@@ -881,12 +898,14 @@
+ 		ret = mt76_queue_alloc(dev, &dev->mt76.q_rx[MT_RXQ_RRO_BAND0],
+ 				       MT_RXQ_ID(MT_RXQ_RRO_BAND0),
+ 				       MT7996_RX_RING_SIZE,
+-				       MT7996_RX_BUF_SIZE,
++				       rro_buf_sz,
+ 				       MT_RXQ_RING_BASE(MT_RXQ_RRO_BAND0));
+ 		if (ret)
+ 			return ret;
+ 
+ 		if (is_mt7992(&dev->mt76) || is_mt7990(&dev->mt76)) {
++			if (mt7996_zte_woe_rx_use_emi(dev))
++				dev->mt76.q_rx[MT_RXQ_RRO_BAND1].buf_offset = L1_CACHE_BYTES;
+ 			dev->mt76.q_rx[MT_RXQ_RRO_BAND1].flags =
+ 				MT_WED_RRO_Q_DATA(1) | MT_QFLAG_WED_RRO_EN;
+ 			if (mtk_wed_device_active(wed) &&
+@@ -896,7 +915,7 @@
+ 					       &dev->mt76.q_rx[MT_RXQ_RRO_BAND1],
+ 					       MT_RXQ_ID(MT_RXQ_RRO_BAND1),
+ 					       MT7996_RX_RING_SIZE,
+-					       MT7996_RX_BUF_SIZE,
++					       rro_buf_sz,
+ 					       MT_RXQ_RING_BASE(MT_RXQ_RRO_BAND1) + hif1_ofs);
+ 			if (ret)
+ 				return ret;
+@@ -993,6 +1012,11 @@
+ 
+ 	usleep_range(1000, 2000);
+ 
++	/* WFDMA/RRO DMA is now stopped: drain IDM-held RX pages before
++	 * mt7996_rro_msdu_page_map_free() reclaims remaining rx_tokens.
++	 */
++	mt7996_zte_woe_rx_ser_drain(dev, force);
++
+ 	for (i = 0; i < __MT_TXQ_MAX; i++) {
+ 		mt76_queue_tx_cleanup(dev, dev->mphy.q_tx[i], true);
+ 		if (phy2)
+@@ -1082,16 +1106,25 @@
+ 		mt76_queue_rx_reset(dev, i);
+ 	}
+ 
++	if (!force)
++		mt7996_zte_woe_rx_ser_part2(dev);
++
+ 	mt7996_dma_enable(dev, !force);
+ }
+ 
+ void mt7996_dma_cleanup(struct mt7996_dev *dev)
+ {
+ 	mt7996_dma_disable(dev, true);
++	/* Drain IDM-held RX pages and unbind WOE RX while page_pools are live. */
++	mt7996_zte_woe_rx_cleanup(dev);
+ 	/* WOE has already stopped IRQ/NAPI and its external producer.
+ 	 * Unmap token payloads only after WFDMA has stopped too. */
+ 	if (mt76_zte_woe_active(&dev->mt76))
+ 		mt7996_tx_token_put(dev);
++	/* Reclaim all remaining RRO rx_tokens BEFORE page_pool_destroy(). */
++	if (mt7996_has_hwrro(dev) &&
++	    !mtk_wed_device_active(&dev->mt76.mmio.wed))
++		mt7996_rro_msdu_page_map_free(dev);
+ 
+ 	mt76_dma_cleanup(&dev->mt76);
+ }
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -904,15 +904,21 @@
+ 				   MT_RRO_3_0_EMU_CONF_EN_MASK);
+ 			if (!mtk_wed_device_active(&dev->mt76.mmio.wed) &&
+ 			    !mt76_npu_device_active(&dev->mt76) &&
+-			    !is_mt7990(&dev->mt76)) {
++			    (!is_mt7990(&dev->mt76) ||
++			     mt7996_zte_woe_rx_use_emi(dev))) {
++				if (dev->wed_rro.emi_rings_cpu.ptr)
++					WRITE_ONCE(dev->wed_rro.emi_rings_cpu.ptr->ring[0].idx, 0);
+ 				if (dev->wed_rro.emi_rings_dma.ptr)
+-					dev->wed_rro.emi_rings_dma.ptr->ring[0].idx = 0;
++					WRITE_ONCE(dev->wed_rro.emi_rings_dma.ptr->ring[0].idx, 0);
++				dma_wmb();
+ 				mt76_wr(dev, MT_RRO_RX_RING_AP_CIDX_ADDR,
+ 					dev->wed_rro.emi_rings_cpu.phy_addr >> 4);
+ 				mt76_wr(dev, MT_RRO_RX_RING_AP_DIDX_ADDR,
+ 					dev->wed_rro.emi_rings_dma.phy_addr >> 4);
+ 				mt76_rr(dev, MT_RRO_RX_RING_AP_DIDX_ADDR);
+-				mt76_set(dev, MT_RRO_3_1_GLOBAL_CONFIG,
++				mt76_rmw(dev, MT_RRO_3_1_GLOBAL_CONFIG,
++					 is_mt7990(&dev->mt76) ?
++					 MT_RRO_3_1_GLOBAL_CONFIG_INTERLEAVE_EN : 0,
+ 					 MT_RRO_3_1_GLOBAL_CONFIG_RXDMAD_SEL |
+ 					 MT_RRO_3_1_GLOBAL_CONFIG_RX_DIDX_WR_EN |
+ 					 MT_RRO_3_1_GLOBAL_CONFIG_RX_CIDX_RD_EN);
+@@ -1053,7 +1059,7 @@
+ 	}
+ 
+ 	if (!mtk_wed_device_active(&dev->mt76.mmio.wed) &&
+-	    !is_mt7990(&dev->mt76) &&
++	    (!is_mt7990(&dev->mt76) || mt7996_zte_woe_rx_use_emi(dev)) &&
+ 	    dev->mt76.hwrro_mode == MT76_HWRRO_V3_1) {
+ 		ptr = dmam_alloc_coherent(dev->mt76.dma_dev,
+ 					  sizeof(*dev->wed_rro.emi_rings_cpu.ptr),
+@@ -1878,9 +1884,6 @@
+ 	mt7996_dma_cleanup(dev);
+ 	mt7996_wed_rro_free(dev);
+ 	mt7996_zte_woe_exit(dev);
+-	if (mt7996_has_hwrro(dev) &&
+-	    !mtk_wed_device_active(&dev->mt76.mmio.wed))
+-		mt7996_rro_msdu_page_map_free(dev);
+ 	tasklet_disable(&dev->mt76.irq_tasklet);
+ 
+ 	mt76_free_device(&dev->mt76);
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -101,7 +101,7 @@
+ 	return true;
+ }
+ 
+-static void mt7996_mac_sta_poll(struct mt7996_dev *dev)
++void mt7996_mac_sta_poll(struct mt7996_dev *dev)
+ {
+ 	static const u8 ac_to_tid[] = {
+ 		[IEEE80211_AC_BE] = 0,
+@@ -208,6 +208,12 @@
+ 
+ 		ewma_avg_signal_add(&msta_link->avg_ack_signal,
+ 				    -msta_link->ack_signal);
++		if (msta_link->ack_signal < 0 && msta_link->ack_signal > -110) {
++			spin_lock(&dev->mt76.rx_lock);
++			ewma_signal_add(&wcid->rssi, -msta_link->ack_signal);
++			wcid->inactive_count = 0;
++			spin_unlock(&dev->mt76.rx_lock);
++		}
+ 	}
+ 
+ 	rcu_read_unlock();
+@@ -2519,6 +2525,14 @@
+ 		if (!t || !t->ptr)
+ 			continue;
+ 
++#ifdef CONFIG_MT7996_ZTE_WOE
++		if (t->qid < __MT_RXQ_MAX &&
++		    dev->mt76.q_rx[t->qid].buf_offset >= L1_CACHE_BYTES) {
++			struct mt76_zte_woe_rx_tag *tag = t->ptr;
++
++			WRITE_ONCE(tag->magic, 0);
++		}
++#endif
+ 		mt76_put_page_pool_buf(t->ptr, false);
+ 		t->dma_addr = 0;
+ 		t->ptr = NULL;
+@@ -3370,6 +3384,12 @@
+ 	mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_RESET_DONE);
+ 	recovered &= mt7996_wait_reset_state(dev, MT_MCU_CMD_NORMAL_STATE);
+ 	mt7996_mac_reset_sta_ps(dev);
++
++	/* Detach WOE before mt7996_dma_start() enables full RX/TX DMA if
++	 * firmware recovery timed out, avoiding any RRO write window on abort.
++	 */
++	if (!recovered)
++		mt7996_zte_woe_ser_resume(dev, false);
+ 
+ 	/* enable DMA Rx/Tx and interrupt */
+ 	mt7996_dma_start(dev, false, false);
+@@ -3759,6 +3779,9 @@
+ 
+ 	mutex_unlock(&mphy->dev->mutex);
+ 
++	if (!list_empty(&phy->dev->mt76.sta_poll_list))
++		mt7996_mac_sta_poll(phy->dev);
++
+ 	mt76_beacon_mon_check(mphy);
+ 	mt76_tx_status_check(mphy->dev, false);
+ 
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -1760,6 +1760,7 @@
+ 	mutex_lock(&dev->mt76.mutex);
+ 	mt7996_mac_sta_remove_links(dev, vif, sta, links);
+ 	mutex_unlock(&dev->mt76.mutex);
++	mt7996_zte_woe_sta_ta_clear(dev, sta);
+ }
+ 
+ static void
+@@ -2365,11 +2366,14 @@
+ 	struct ieee80211_sta *sta = link_sta->sta;
+ 	struct mt7996_sta *msta = (void *)sta->drv_priv;
+ 	struct mt7996_sta_link *link;
+-	struct rate_info rate;
++	struct rate_info rate, rxrate;
++	bool woe_rx = mt7996_zte_woe_rx_enabled(dev);
++	unsigned long ts;
++	u16 valid_links = READ_ONCE(sta->valid_links);
+ 	u8 id = link_sta->link_id;
+ 
+-	if (!sta->mlo || id >= IEEE80211_MLD_MAX_NUM_LINKS ||
+-	    !(READ_ONCE(sta->valid_links) & BIT(id)))
++	if (!valid_links || id >= IEEE80211_MLD_MAX_NUM_LINKS ||
++	    !(valid_links & BIT(id)))
+ 		return;
+ 
+ 	rcu_read_lock();
+@@ -2382,11 +2386,39 @@
+ 
+ 	spin_lock_bh(&dev->mt76.status_lock);
+ 	rate = link->wcid.rate;
++	rxrate = link->wcid.rx_rate;
+ 	spin_unlock_bh(&dev->mt76.status_lock);
+ 	if (rate.legacy || (rate.flags & ~RATE_INFO_FLAGS_SHORT_GI)) {
+ 		sinfo->txrate = rate;
+ 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
+ 	}
++	if (woe_rx && (rxrate.legacy || rxrate.flags)) {
++		sinfo->rxrate = rxrate;
++		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BITRATE);
++	}
++	if (woe_rx) {
++		sinfo->rx_packets = link->wcid.stats.rx_packets;
++		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_PACKETS);
++		if (link->ack_signal < 0 && link->ack_signal > -110) {
++			sinfo->signal = (s8)link->ack_signal;
++			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL);
++			sinfo->signal_avg =
++				-(s8)ewma_avg_signal_read(&link->avg_ack_signal);
++			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL_AVG);
++		}
++	}
++	sinfo->tx_failed = link->wcid.stats.tx_failed;
++	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_FAILED);
++	sinfo->tx_retries = link->wcid.stats.tx_retries;
++	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_RETRIES);
++	ts = READ_ONCE(link->wcid.last_active);
++	if (mt76_zte_woe_active(&dev->mt76) && ts) {
++		unsigned long now = jiffies;
++
++		sinfo->inactive_time = time_after_eq(now, ts) ?
++			jiffies_to_msecs(now - ts) : 0;
++		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME);
++	}
+ out:
+ 	rcu_read_unlock();
+ }
+@@ -2400,6 +2432,12 @@
+ 	struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
+ 	struct mt7996_sta_link *msta_link = &msta->deflink;
+ 	struct rate_info *txrate = &msta_link->wcid.rate;
++	struct rate_info rxrate = {};
++	bool woe_rx = mt7996_zte_woe_rx_enabled(dev);
++	bool has_links = !!READ_ONCE(sta->valid_links);
++	bool has_last_active = false;
++	unsigned long last_active = 0;
++	u64 rx_packets = 0;
+ 	u32 tx_failed = 0, tx_retries = 0;
+ 	unsigned int link_id;
+ 
+@@ -2422,21 +2460,76 @@
+ 	rcu_read_lock();
+ 	for (link_id = 0; link_id < ARRAY_SIZE(msta->link); link_id++) {
+ 		struct mt7996_sta_link *iter = mt7996_sta_link(msta, link_id);
++		unsigned long ts;
++		bool newer = false;
+ 
+ 		if (!iter)
+ 			continue;
+ 
+ 		tx_failed += iter->wcid.stats.tx_failed;
+ 		tx_retries += iter->wcid.stats.tx_retries;
++		rx_packets += iter->wcid.stats.rx_packets;
++
++		ts = READ_ONCE(iter->wcid.last_active);
++		if (ts && (!has_last_active || time_after(ts, last_active))) {
++			last_active = ts;
++			has_last_active = true;
++			newer = true;
++		}
++
++		if (woe_rx && (newer || (!rxrate.legacy && !rxrate.flags))) {
++			struct rate_info cur;
++
++			spin_lock_bh(&dev->mt76.status_lock);
++			cur = iter->wcid.rx_rate;
++			spin_unlock_bh(&dev->mt76.status_lock);
++			if (cur.legacy || cur.flags)
++				rxrate = cur;
++		}
+ 	}
+ 	rcu_read_unlock();
+ 
+-	sinfo->tx_failed = tx_failed;
+-	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_FAILED);
++	if (!has_last_active) {
++		unsigned long ts = READ_ONCE(msta_link->wcid.last_active);
+ 
+-	sinfo->tx_retries = tx_retries;
+-	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_RETRIES);
++		if (ts) {
++			last_active = ts;
++			has_last_active = true;
++		}
++	}
++
++	if (mt76_zte_woe_active(&dev->mt76)) {
++		bool hw_active = mt7996_zte_woe_sta_hw_active(dev, sta->addr,
++							      msecs_to_jiffies(35000));
++		u32 inactive_ms = U32_MAX;
++
++		if (has_last_active) {
++			unsigned long now = jiffies;
++
++			inactive_ms = time_after_eq(now, last_active) ?
++				jiffies_to_msecs(now - last_active) : 0;
++		}
++		if (hw_active && inactive_ms > 5000U)
++			inactive_ms = 5000U;
++		if (inactive_ms != U32_MAX) {
++			sinfo->inactive_time = inactive_ms;
++			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME);
++		}
++	}
++
++	if (woe_rx && (rxrate.legacy || rxrate.flags)) {
++		sinfo->rxrate = rxrate;
++		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BITRATE);
++	}
++
++	if (!has_links) {
++		sinfo->tx_failed = tx_failed;
++		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_FAILED);
+ 
++		sinfo->tx_retries = tx_retries;
++		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_RETRIES);
++	}
++
+ 	sinfo->ack_signal = (s8)msta_link->ack_signal;
+ 	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_ACK_SIGNAL);
+ 
+@@ -2444,6 +2537,15 @@
+ 		-(s8)ewma_avg_signal_read(&msta_link->avg_ack_signal);
+ 	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_ACK_SIGNAL_AVG);
+ 
++	if (woe_rx && msta_link->ack_signal < 0 && msta_link->ack_signal > -110) {
++		sinfo->signal = (s8)msta_link->ack_signal;
++		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL);
++
++		sinfo->signal_avg =
++			-(s8)ewma_avg_signal_read(&msta_link->avg_ack_signal);
++		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL_AVG);
++	}
++
+ 	/* D-16 bypasses mac80211. Use firmware MSDU counters for TX only,
+ 	 * without adding TX_FREE events or synthesizing ACKs.
+ 	 */
+@@ -2466,6 +2568,24 @@
+ 
+ 		sinfo->rx_packets = msta_link->wcid.stats.rx_packets;
+ 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_PACKETS);
++	} else if (woe_rx) {
++		u64 hw_rx_pkts = 0, hw_rx_bytes = 0;
++		u64 hw_tx_pkts = 0, hw_tx_bytes = 0;
++		bool has_hw_stats;
++
++		has_hw_stats = mt7996_zte_woe_sta_get_hw_stats(dev, sta->addr,
++							       &hw_rx_pkts,
++							       &hw_rx_bytes,
++							       &hw_tx_pkts,
++							       &hw_tx_bytes);
++		if (!has_links) {
++			sinfo->rx_packets = rx_packets ?: hw_rx_pkts;
++			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_PACKETS);
++		}
++		if (has_hw_stats) {
++			sinfo->rx_bytes = hw_rx_bytes;
++			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BYTES64);
++		}
+ 	}
+ }
+ 
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -663,7 +663,142 @@
+ 
+ 	return 0;
+ }
++
++static void
++mt7996_mcu_update_rx_rate(struct rate_info *rx_rate,
++			  const struct all_sta_trx_rate *mcu_rate)
++{
++	static const u16 cck_rates[] = { 10, 20, 55, 110 };
++	static const u16 ofdm_rates[] = {
++		60, 90, 120, 180, 240, 360, 480, 540,
++		480, 240, 120, 60, 540, 360, 180, 90,
++	};
++	struct rate_info rate = {};
++	u8 mcs, nss;
++
++	if (mcu_rate->rx_coding > 1)
++		return;
++
++	switch (mcu_rate->rx_bw) {
++	case IEEE80211_STA_RX_BW_20:
++		rate.bw = RATE_INFO_BW_20;
++		break;
++	case IEEE80211_STA_RX_BW_40:
++		rate.bw = RATE_INFO_BW_40;
++		break;
++	case IEEE80211_STA_RX_BW_80:
++		rate.bw = RATE_INFO_BW_80;
++		break;
++	case IEEE80211_STA_RX_BW_160:
++		rate.bw = RATE_INFO_BW_160;
++		break;
++	case IEEE80211_STA_RX_BW_320:
++	case IEEE80211_STA_RX_BW_320 + 1:
++		rate.bw = RATE_INFO_BW_320;
++		break;
++	default:
++		return;
++	}
++
++	nss = mcu_rate->rx_nsts + 1;
++	if (mcu_rate->rx_stbc) {
++		if (nss < 2)
++			return;
++		nss >>= 1;
++	}
+ 
++	switch (mcu_rate->rx_mode) {
++	case MT_PHY_TYPE_CCK: {
++		u8 idx = mcu_rate->rx_rate & ~BIT(2);
++
++		if (idx >= ARRAY_SIZE(cck_rates))
++			return;
++		rate.legacy = cck_rates[idx];
++		break;
++	}
++	case MT_PHY_TYPE_OFDM:
++		if (mcu_rate->rx_rate >= ARRAY_SIZE(ofdm_rates))
++			return;
++		rate.legacy = ofdm_rates[mcu_rate->rx_rate];
++		break;
++	case MT_PHY_TYPE_HT:
++	case MT_PHY_TYPE_HT_GF:
++		if (mcu_rate->rx_rate > 31 || mcu_rate->rx_gi > 1)
++			return;
++		rate.mcs = mcu_rate->rx_rate;
++		rate.flags = RATE_INFO_FLAGS_MCS;
++		if (mcu_rate->rx_gi)
++			rate.flags |= RATE_INFO_FLAGS_SHORT_GI;
++		break;
++	case MT_PHY_TYPE_VHT:
++		if (mcu_rate->rx_rate > 9 || !nss || nss > 4 ||
++		    mcu_rate->rx_gi > 1)
++			return;
++		rate.mcs = mcu_rate->rx_rate;
++		rate.nss = nss;
++		rate.flags = RATE_INFO_FLAGS_VHT_MCS;
++		if (mcu_rate->rx_gi)
++			rate.flags |= RATE_INFO_FLAGS_SHORT_GI;
++		break;
++	case MT_PHY_TYPE_HE_SU:
++	case MT_PHY_TYPE_HE_EXT_SU:
++	case MT_PHY_TYPE_HE_TB:
++	case MT_PHY_TYPE_HE_MU:
++		mcs = mcu_rate->rx_rate & 0xf;
++		if (mcs > 11 || !nss || nss > 4 ||
++		    mcu_rate->rx_gi > NL80211_RATE_INFO_HE_GI_3_2)
++			return;
++		rate.mcs = mcs;
++		rate.nss = nss;
++		rate.he_gi = mcu_rate->rx_gi;
++		rate.flags = RATE_INFO_FLAGS_HE_MCS;
++		break;
++	case MT_PHY_TYPE_EHT_SU:
++	case MT_PHY_TYPE_EHT_TRIG:
++	case MT_PHY_TYPE_EHT_MU:
++		mcs = mcu_rate->rx_rate & 0xf;
++		if (mcs > 13 || !nss || nss > 4 ||
++		    mcu_rate->rx_gi > NL80211_RATE_INFO_EHT_GI_3_2)
++			return;
++		rate.mcs = mcs;
++		rate.nss = nss;
++		rate.eht_gi = mcu_rate->rx_gi;
++		rate.flags = RATE_INFO_FLAGS_EHT_MCS;
++		break;
++	default:
++		return;
++	}
++
++	*rx_rate = rate;
++}
++
++static void
++mt7996_mcu_queue_rx_sta_poll(struct mt7996_dev *dev, struct mt76_wcid *wcid)
++{
++	struct ieee80211_sta *sta;
++	struct mt7996_sta *msta;
++	unsigned int link_id;
++
++	if (!wcid->sta || wcid->sta_disabled)
++		return;
++
++	mt76_wcid_add_poll(&dev->mt76, wcid);
++
++	sta = wcid_to_sta(wcid);
++	if (!sta || !sta->mlo)
++		return;
++
++	msta = (struct mt7996_sta *)sta->drv_priv;
++	for (link_id = 0; link_id < ARRAY_SIZE(msta->link); link_id++) {
++		struct mt7996_sta_link *iter = mt7996_sta_link(msta, link_id);
++
++		if (!iter || &iter->wcid == wcid || !iter->wcid.sta ||
++		    iter->wcid.sta_disabled)
++			continue;
++		mt76_wcid_add_poll(&dev->mt76, &iter->wcid);
++	}
++}
++
+ /* Subset of MediaTek 0106: a 5 GHz SU data rate for a bound TCF
+  * client, never RX, ER/DCM, trigger or RU rates. A single link can
+  * have multiple spatial streams. Called with RCU and status_lock.
+@@ -859,10 +994,13 @@
+ 			 */
+ 			spin_lock_bh(&dev->mt76.status_lock);
+ 			if (!wcid || wcid->idx != wlan_idx ||
+-			    mt76_wcid_ptr(dev, wlan_idx) != wcid)
++			    mt76_wcid_ptr(dev, wlan_idx) != wcid) {
+ 				atomic_inc(&d->no_wcid);
+-			else if (!mt7996_mcu_refresh_woe_rate(dev, wcid, tx))
+-				ret = mt7996_mcu_update_tx_gi(&wcid->rate, tx);
++			} else {
++				if (!mt7996_mcu_refresh_woe_rate(dev, wcid, tx))
++					ret = mt7996_mcu_update_tx_gi(&wcid->rate, tx);
++				mt7996_mcu_update_rx_rate(&wcid->rx_rate, tx);
++			}
+ 			spin_unlock_bh(&dev->mt76.status_lock);
+ 			if (ret) {
+ 				atomic_inc(&d->gi_err);
+@@ -884,18 +1022,25 @@
+ 					le32_to_cpu(res->adm_stat[i].rx_bytes[ac]);
+ 			}
+ 			break;
+-		case UNI_ALL_STA_TXRX_MSDU_COUNT:
++		case UNI_ALL_STA_TXRX_MSDU_COUNT: {
++			u32 tx_cnt, rx_cnt;
++
+ 			wlan_idx = le16_to_cpu(res->msdu_cnt[i].wlan_idx);
+ 			wcid = mt76_wcid_ptr(dev, wlan_idx);
+ 
+ 			if (!wcid)
+ 				break;
+ 
+-			wcid->stats.tx_packets +=
+-				le32_to_cpu(res->msdu_cnt[i].tx_msdu_cnt);
+-			wcid->stats.rx_packets +=
+-				le32_to_cpu(res->msdu_cnt[i].rx_msdu_cnt);
++			tx_cnt = le32_to_cpu(res->msdu_cnt[i].tx_msdu_cnt);
++			rx_cnt = le32_to_cpu(res->msdu_cnt[i].rx_msdu_cnt);
++			wcid->stats.tx_packets += tx_cnt;
++			wcid->stats.rx_packets += rx_cnt;
++			if (tx_cnt || rx_cnt)
++				WRITE_ONCE(wcid->last_active, jiffies ?: 1UL);
++			if (rx_cnt)
++				mt7996_mcu_queue_rx_sta_poll(dev, wcid);
+ 			break;
++		}
+ 		default:
+ 			break;
+ 		}
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -1000,6 +1000,7 @@
+ }
+ #endif
+ void mt7996_mac_update_stats(struct mt7996_phy *phy);
++void mt7996_mac_sta_poll(struct mt7996_dev *dev);
+ void mt7996_mac_twt_teardown_flow(struct mt7996_dev *dev,
+ 				  struct mt7996_vif_link *link,
+ 				  struct mt7996_sta_link *msta_link,

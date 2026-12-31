@@ -1,0 +1,199 @@
+Subject: [PATCH] wifi: mt7996: add opt-in OEM UNI_CMD_PEER_MLD (0x83 Tag 0x01, default off)
+
+Gate mt7996_mcu_peer_mld_info_set() (cmd=0x83, tag=0x0001) behind
+writable 0644 module parameter zte_oem_peer_mld (default false).
+Upstream mt7996 and the 20251226 t-neptune-main-mt7993-2424 firmware
+manage MLD associations solely via STA_REC_MLD (0x20), STA_REC_EHT_MLD
+(0x21), and STA_REC_MLD_OFF (0x22); sending vendor UNI_CMD_PEER_MLD
+before STA_REC creation and repeatedly on reassoc without teardown
+conflicts with firmware MLD state.
+
+---
+--- a/mt76_connac_mcu.h
++++ b/mt76_connac_mcu.h
+@@ -1322,6 +1322,7 @@
+ 	MCU_UNI_CMD_ASSERT_DUMP = 0x6f,
+ 	MCU_UNI_CMD_EXT_EEPROM_CTRL = 0x74,
+ 	MCU_UNI_CMD_RADIO_STATUS = 0x80,
++	MCU_UNI_CMD_PEER_MLD = 0x83,
+ 	MCU_UNI_CMD_SDO = 0x88,
+ };
+ 
+--- a/mt7996/mcu.h
++++ b/mt7996/mcu.h
+@@ -1046,6 +1046,37 @@
+ };
+ 
+ enum {
++	UNI_CMD_PEER_MLD_INFO_SET = 1,
++};
++
++struct peer_mld_link_info {
++	__le16 fw_link_idx;
++	u8 link_id;
++	u8 pad0;
++	__le16 link_wcid;
++	u8 band_idx;
++	u8 pad1;
++} __packed;
++
++struct peer_mld_info_hdr {
++	u8 ver;
++	u8 peer_mld_addr[ETH_ALEN];
++	u8 rsv0;
++	__le16 fw_mld_idx;
++	__le16 rsv1;
++
++	__le16 tag;
++	__le16 len;
++	u8 hw_ver;
++	u8 link_cnt;
++	__le16 rsv2;
++	__le16 primary_mld_id;
++	__le16 secondary_mld_id;
++	__le16 setup_wcid;
++	__le16 rsv3;
++} __packed;
++
++enum {
+ 	MT7996_SEC_MODE_PLAIN,
+ 	MT7996_SEC_MODE_AES,
+ 	MT7996_SEC_MODE_SCRAMBLE,
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -815,6 +815,9 @@
+ 		       struct mt7996_vif_link *link,
+ 		       struct mt7996_sta_link *msta_link,
+ 		       int conn_state, bool newly);
++int mt7996_mcu_peer_mld_info_set(struct mt7996_dev *dev,
++				 struct ieee80211_vif *vif,
++				 struct ieee80211_sta *sta);
+ int mt7996_mcu_teardown_mld_sta(struct mt7996_dev *dev,
+ 				struct mt7996_vif_link *link,
+ 				struct mt7996_sta_link *msta_link);
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -3261,6 +3261,99 @@
+ 	return ret;
+ }
+ 
++static bool zte_oem_peer_mld = false;
++module_param(zte_oem_peer_mld, bool, 0644);
++MODULE_PARM_DESC(zte_oem_peer_mld, "Opt-in OEM MT7993 UNI_CMD_PEER_MLD (0x83) before STA_REC (default: N)");
++
++int mt7996_mcu_peer_mld_info_set(struct mt7996_dev *dev,
++				 struct ieee80211_vif *vif,
++				 struct ieee80211_sta *sta)
++{
++	struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
++	struct mt7996_sta_link *def_link, *sec_link = NULL, *msta_link;
++	struct ieee80211_link_sta *link_sta;
++	struct peer_mld_link_info *entry;
++	struct peer_mld_info_hdr *hdr;
++	u16 primary, secondary, setup_wcid;
++	unsigned int link_id;
++	struct sk_buff *skb;
++	u8 link_cnt = 0;
++	int ret;
++
++	BUILD_BUG_ON(sizeof(*hdr) != 0x1c);
++	BUILD_BUG_ON(sizeof(*entry) != 0x08);
++	BUILD_BUG_ON(offsetof(struct peer_mld_info_hdr, fw_mld_idx) != 0x08);
++	BUILD_BUG_ON(offsetof(struct peer_mld_info_hdr, tag) != 0x0c);
++	BUILD_BUG_ON(offsetof(struct peer_mld_info_hdr, primary_mld_id) != 0x14);
++	BUILD_BUG_ON(offsetof(struct peer_mld_info_hdr, setup_wcid) != 0x18);
++
++	if (!READ_ONCE(zte_oem_peer_mld) || !is_mt7990(&dev->mt76) ||
++	    !sta->mlo || !sta->valid_links)
++		return 0;
++
++	def_link = mt7996_sta_link_protected(dev, msta, msta->deflink_id);
++	if (!def_link)
++		return -EINVAL;
++
++	primary = def_link->wcid.idx;
++	setup_wcid = primary;
++	secondary = primary;
++	if (msta->seclink_id < IEEE80211_MLD_MAX_NUM_LINKS &&
++	    msta->seclink_id != msta->deflink_id) {
++		sec_link = mt7996_sta_link_protected(dev, msta, msta->seclink_id);
++		if (sec_link)
++			secondary = sec_link->wcid.idx;
++	}
++
++	for_each_sta_active_link(vif, sta, link_sta, link_id) {
++		msta_link = mt7996_sta_link_protected(dev, msta, link_id);
++		if (!msta_link || !mt7996_vif_link(dev, vif, link_id))
++			continue;
++		link_cnt++;
++	}
++	if (!link_cnt)
++		return -EINVAL;
++
++	skb = mt76_mcu_msg_alloc(&dev->mt76, NULL,
++				 sizeof(*hdr) + link_cnt * sizeof(*entry));
++	if (!skb)
++		return -ENOMEM;
++
++	hdr = skb_put_zero(skb, sizeof(*hdr));
++	ether_addr_copy(hdr->peer_mld_addr, sta->addr);
++	hdr->fw_mld_idx = cpu_to_le16(primary);
++	hdr->tag = cpu_to_le16(UNI_CMD_PEER_MLD_INFO_SET);
++	hdr->len = cpu_to_le16(0x10 + link_cnt * sizeof(*entry));
++	hdr->link_cnt = link_cnt;
++	hdr->primary_mld_id = cpu_to_le16(primary);
++	hdr->secondary_mld_id = cpu_to_le16(secondary);
++	hdr->setup_wcid = cpu_to_le16(setup_wcid);
++
++	for_each_sta_active_link(vif, sta, link_sta, link_id) {
++		struct mt7996_vif_link *link;
++
++		msta_link = mt7996_sta_link_protected(dev, msta, link_id);
++		if (!msta_link)
++			continue;
++		link = mt7996_vif_link(dev, vif, link_id);
++		if (!link)
++			continue;
++
++		entry = skb_put_zero(skb, sizeof(*entry));
++		entry->fw_link_idx = cpu_to_le16(msta_link->wcid.idx);
++		entry->link_id = link_id;
++		entry->link_wcid = cpu_to_le16(msta_link->wcid.idx);
++		entry->band_idx = link->mt76.band_idx;
++	}
++
++	ret = mt76_mcu_skb_send_msg(&dev->mt76, skb,
++				    MCU_WMWA_UNI_CMD(PEER_MLD), true);
++	dev_info(dev->mt76.dev,
++		 "OEM PEER_MLD: Peer=%pM links=%u prim=%u sec=%u setup=%u ret=%d\n",
++		 sta->addr, link_cnt, primary, secondary, setup_wcid, ret);
++	return ret;
++}
++
+ int mt7996_mcu_teardown_mld_sta(struct mt7996_dev *dev,
+ 				struct mt7996_vif_link *link,
+ 				struct mt7996_sta_link *msta_link)
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -1598,6 +1598,10 @@
+ 
+ 	mt7996_mac_sta_remove_links(dev, vif, sta, rem);
+ 	ret = mt7996_mac_sta_add_links(dev, vif, sta, add);
++	if (!ret && add && is_mt7990(&dev->mt76) && sta->mlo &&
++	    vif->type == NL80211_IFTYPE_AP &&
++	    (msta->deflink.wcid.tx_info & MT_WCID_TX_INFO_SET))
++		mt7996_mcu_peer_mld_info_set(dev, vif, sta);
+ 
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+@@ -1660,6 +1664,10 @@
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 
++	if (ev == MT76_STA_EVENT_ASSOC && is_mt7990(&dev->mt76) && sta->mlo &&
++	    vif->type == NL80211_IFTYPE_AP)
++		mt7996_mcu_peer_mld_info_set(dev, vif, sta);
++
+ 	for_each_sta_active_link(vif, sta, link_sta, link_id) {
+ 		struct ieee80211_bss_conf *link_conf;
+ 		struct mt7996_sta_link *msta_link;

@@ -1,0 +1,27 @@
+Subject: [PATCH] mt7996: allow verified single-link MLD stations into WOE direct path
+
+A Wi-Fi 7 client can associate as an MLD with a single active link (e.g.
+5 GHz-only EHT MLO tablet or phone). mt7996_mcu_sta_mld_setup_tlv() already
+encodes link_num=1 with setup_wcid == primary_id == seconed_id for that
+station. Accept this verified single-link STA_REC_MLD reply in woe_mld_secure
+so single-link MLD clients can enter hardware WOE direct forwarding instead
+of falling back to 100% CPU software TX.
+
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -3086,12 +3086,13 @@
+ 	/* Preserve every original firmware command. This result records
+ 	 * whether it contained both members and the original setup WCID.
+ 	 */
+-	return nlinks == 2 && encoded == sta->valid_links &&
++	return (nlinks == 1 || nlinks == 2) && encoded == sta->valid_links &&
+ 	       msta->woe_setup_id == sta->deflink.link_id &&
+ 	       msta->deflink_id == msta->woe_setup_id &&
+ 	       le16_to_cpu(mld_setup->setup_wcid) == msta->woe_setup_wcid &&
+ 	       mld_setup->primary_id == mld_setup->setup_wcid &&
+-	       mld_setup->seconed_id != mld_setup->primary_id;
++	       (nlinks == 1 ? mld_setup->seconed_id == mld_setup->primary_id :
++			      mld_setup->seconed_id != mld_setup->primary_id);
+ }
+ 
+ static void

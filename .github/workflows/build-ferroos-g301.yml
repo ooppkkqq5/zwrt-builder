@@ -44,8 +44,12 @@ jobs:
         run: |
           cp -a "$GITHUB_WORKSPACE/ferroos-g301/." FerroOS/
           cd FerroOS
+          rm -rf package/kernel/mt76
+          cp -a "$GITHUB_WORKSPACE/ferroos-g301/package/kernel/mt76" package/kernel/mt76
           test -f target/linux/zte/files/arch/arm64/boot/dts/zte/zx279132-zte-g301.dts
           test -f package/base-files/files/etc/uci-defaults/96-cpufreq-validate-min
+          grep -q '39c960c3ada558b4c2e7915772483d3731573d09' package/kernel/mt76/Makefile
+          test $(ls package/kernel/mt76/patches | wc -l) -gt 50
           grep -q 'BoardProfile' package/zte/zte-rs/crates/zte-hal/src/boards.rs
           grep -q 'BOARD_G301' package/zte/zte-rs/crates/zte-hal/src/boards.rs
           grep -q 'zte_g301' target/linux/zte/image/pon-onus.mk

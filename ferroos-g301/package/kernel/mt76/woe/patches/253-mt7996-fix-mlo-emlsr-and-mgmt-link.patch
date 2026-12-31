@@ -1,0 +1,224 @@
+Subject: [PATCH] wifi: mt7996: fix MT7990 eMLSR, MLD mgmt/nullfunc awake-link TX, MAT, disassoc ALTX and link stats
+
+1. Disable broken MT7990/MT7993 AP MLD eMLSR advertisement (and reject
+   eMLSR mode updates on MT7990) while keeping 2-link STR MLO intact.
+   Populate eht_mld->eml_cap on non-MT7990 chips.
+2. Backport openwrt/mt76 46b67e5b7c and harden MLD mgmt & nullfunc TX:
+   - In mt7996_tx(), resolve link-agnostic unicast MLD management frames
+     and unicast MLD 3-addr/4-addr Nullfunc / QoS Nullfunc probes to an
+     awake (preferring 5 GHz) link BEFORE rewriting hdr->addr1..3 and
+     picking wcid, stamping IEEE80211_TX_CTRL_MLO_LINK so
+     mt7996_tx_prepare_skb() stays aligned.
+   - In mt7996_mac_write_txwi_80211(), set MT_TXD5_FL and MT_TXD6_DIS_MAT
+     for SW-translated MLD management frames and all unicast MLD Nullfunc /
+     QoS Nullfunc frames without forcing MT_LMAC_ALTX0 on associated peers.
+3. Backport openwrt/mt76 0898393ee0a0: clear MT_WCID_TX_INFO_SET on
+   disassoc and route non-data frames for !MT_WCID_TX_INFO_SET WCIDs to
+   MT_TXQ_PSD (ALTX0) so teardown/unassociated frames never wedge in PS.
+4. Backport openwrt/mt76 5d85015105 TX error aggregation: sum tx_failed
+   and tx_retries across all MLD links in mt7996_sta_statistics().
+
+--- a/tx.c
++++ b/tx.c
+@@ -822,7 +822,8 @@
+ 		if ((dev->drv->drv_flags & MT_DRV_HW_MGMT_TXQ) &&
+ 		    !(info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) &&
+ 		    !ieee80211_is_data_present(hdr->frame_control) &&
+-		    (!ieee80211_is_bufferable_mmpdu(skb) ||
++		    (!(wcid->tx_info & MT_WCID_TX_INFO_SET) ||
++		     !ieee80211_is_bufferable_mmpdu(skb) ||
+ 		     ieee80211_is_deauth(hdr->frame_control) ||
+ 		     ieee80211_is_disassoc(hdr->frame_control) ||
+ 		     head == &wcid->tx_offchannel))
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -479,6 +479,7 @@
+ 		struct mt76_phy mphy;
+ 	};
+ 
++	struct wiphy_iftype_ext_capab iftype_caps[2];
+ 	struct mt7996_phy *radio_phy[MT7996_MAX_RADIOS];
+ 	struct wiphy_radio radios[MT7996_MAX_RADIOS];
+ 	struct wiphy_radio_freq_range radio_freqs[MT7996_MAX_RADIOS];
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -514,6 +514,16 @@
+ 	wiphy->mbssid_max_interfaces = 16;
+ 	wiphy->iftype_ext_capab = iftypes_ext_capa;
+ 	wiphy->num_iftype_ext_capab = ARRAY_SIZE(iftypes_ext_capa);
++	if (is_mt7990(&dev->mt76)) {
++		BUILD_BUG_ON(sizeof(dev->iftype_caps) != sizeof(iftypes_ext_capa));
++		memcpy(dev->iftype_caps, iftypes_ext_capa, sizeof(iftypes_ext_capa));
++		/* MT7990/MT7993 eMLSR lacks peer padding/transition delay and
++		 * mgmt-frame ICF handling; advertising it stalls single-radio
++		 * eMLSR peers (e.g. Wi-Fi 7 iPhones) without benefiting STR.
++		 */
++		dev->iftype_caps[0].eml_capabilities = 0;
++		wiphy->iftype_ext_capab = dev->iftype_caps;
++	}
+ 
+ 	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_BSS_COLOR);
+ 	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_VHT_IBSS);
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -1732,6 +1732,9 @@
+ 	struct mt7996_vif_link *link;
+ 	struct sk_buff *skb;
+ 	struct tlv *tlv;
++
++	if (is_mt7990(&dev->mt76))
++		return -EOPNOTSUPP;
+ 
+ 	msta_link = mt76_dereference(msta->link[eml_params->link_id],
+ 				     &dev->mt76);
+@@ -3076,6 +3079,8 @@
+ 
+ 	for (i = 0; i < ARRAY_SIZE(eht_mld->str_cap); i++)
+ 		eht_mld->str_cap[i] = 0x7;
++
++	eht_mld->eml_cap = is_mt7990(&dev->mt76) ? 0 : cpu_to_le16(sta->eml_cap);
+ }
+ 
+ /* The generic parser also returns success for non-result replies.
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -1113,16 +1113,18 @@
+ 	}
+ 
+ 	if (vif && ieee80211_vif_is_mld(vif) &&
+-	    (multicast || unlikely(skb->protocol == cpu_to_be16(ETH_P_PAE))))
++	    (multicast || unlikely(skb->protocol == cpu_to_be16(ETH_P_PAE)) ||
++	     (ieee80211_is_mgmt(fc) && wcid->sta)))
+ 		txwi[5] |= cpu_to_le32(MT_TXD5_FL);
+ 
+-	if (ieee80211_is_nullfunc(fc) && ieee80211_has_a4(fc) &&
+-	    vif && ieee80211_vif_is_mld(vif)) {
++	if ((ieee80211_is_nullfunc(fc) || ieee80211_is_qos_nullfunc(fc)) &&
++	    !multicast && vif && ieee80211_vif_is_mld(vif)) {
+ 		txwi[5] |= cpu_to_le32(MT_TXD5_FL);
+ 		txwi[6] |= cpu_to_le32(MT_TXD6_DIS_MAT);
+ 	}
+ 
+-	if (!wcid->sta && ieee80211_is_mgmt(fc))
++	if (ieee80211_is_mgmt(fc) &&
++	    (!wcid->sta || (vif && ieee80211_vif_is_mld(vif))))
+ 		txwi[6] |= cpu_to_le32(MT_TXD6_DIS_MAT);
+ }
+ 
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -1648,6 +1648,7 @@
+ 			else if (sta->mlo && links == BIT(link_id)) /* last link */
+ 				mt7996_mcu_teardown_mld_sta(dev, link,
+ 							    msta_link);
++			msta_link->wcid.tx_info &= ~MT_WCID_TX_INFO_SET;
+ 			msta_link->wcid.sta_disabled = 1;
+ 			msta_link->wcid.sta = 0;
+ 			spin_lock_bh(&msta_link->woe_ps_lock);
+@@ -1855,6 +1856,9 @@
+ 		       ieee80211_is_data_present(hdr->frame_control) &&
+ 		       !is_multicast_ether_addr(hdr->addr1) &&
+ 		       skb->protocol != cpu_to_be16(ETH_P_PAE);
++	bool mlo_null = !mlo_8023 &&
++			(ieee80211_is_nullfunc(hdr->frame_control) ||
++			 ieee80211_is_qos_nullfunc(hdr->frame_control));
+ 
+ 	rcu_read_lock();
+ 
+@@ -1869,9 +1873,48 @@
+ 
+ 	/* Queue implicit data on the TXQ owner. Keep the Ethernet or MLD
+ 	 * addresses for MAT: tx_prepare_skb may select a different link.
++	 * For link-agnostic unicast MLD management frames and unicast MLD
++	 * Nullfunc / QoS Nullfunc probes, select an awake (preferring 5 GHz)
++	 * link before rewriting A1..A3.
+ 	 */
+-	if (mlo_8023 || link_id == IEEE80211_LINK_UNSPECIFIED)
++	if (mlo_8023) {
+ 		link_id = deflink_id;
++	} else if (link_id == IEEE80211_LINK_UNSPECIFIED || mlo_null) {
++		if (link_id == IEEE80211_LINK_UNSPECIFIED)
++			link_id = deflink_id;
++		if (!mlo_qos && sta && sta->mlo && vif &&
++		    ieee80211_vif_is_mld(vif) &&
++		    (ieee80211_is_mgmt(hdr->frame_control) || mlo_null) &&
++		    !is_multicast_ether_addr(hdr->addr1)) {
++			u8 sec_id = READ_ONCE(msta->seclink_id);
++			u16 live = READ_ONCE(vif->active_links) & READ_ONCE(sta->valid_links);
++			struct mt7996_sta_link *def = mt7996_sta_link(msta, deflink_id);
++			struct mt7996_sta_link *sec =
++				sec_id < IEEE80211_MLD_MAX_NUM_LINKS && sec_id != deflink_id ?
++				mt7996_sta_link(msta, sec_id) : NULL;
++			bool def_ok = def && (live & BIT(deflink_id)) &&
++				      def->wcid.sta && def->wcid.link_valid &&
++				      !def->wcid.sta_disabled && !def->wcid.offchannel &&
++				      mt76_wcid_ptr(dev, def->wcid.idx) == &def->wcid;
++			bool sec_ok = sec && (live & BIT(sec_id)) &&
++				      sec->wcid.sta && sec->wcid.link_valid &&
++				      !sec->wcid.sta_disabled && !sec->wcid.offchannel &&
++				      mt76_wcid_ptr(dev, sec->wcid.idx) == &sec->wcid;
++
++			link_id = deflink_id;
++			if (sec_ok) {
++				bool def_ps = !def_ok || test_bit(MT_WCID_FLAG_PS, &def->wcid.flags);
++				bool sec_ps = test_bit(MT_WCID_FLAG_PS, &sec->wcid.flags);
++
++				if (!def_ok ||
++				    (def_ps != sec_ps ? def_ps :
++				     !def_ps && sec->wcid.phy_idx > def->wcid.phy_idx))
++					link_id = sec_id;
++			}
++			info->control.flags &= ~IEEE80211_TX_CTRL_MLO_LINK;
++			info->control.flags |= FIELD_PREP(IEEE80211_TX_CTRL_MLO_LINK, link_id);
++		}
++	}
+ 
+ 	if (!mlo_8023 && !mlo_qos && vif && ieee80211_vif_is_mld(vif)) {
+ 		struct ieee80211_bss_conf *link_conf;
+@@ -1892,9 +1935,10 @@
+ 
+ 		link_conf = rcu_dereference(vif->link_conf[link_id]);
+ 		if (link_conf) {
+-			memcpy(hdr->addr2, link_conf->addr, ETH_ALEN);
+-			if (ether_addr_equal(vif->addr, hdr->addr3))
++			if (ether_addr_equal(vif->addr, hdr->addr3) ||
++			    (mlo_null && ether_addr_equal(hdr->addr2, hdr->addr3)))
+ 				memcpy(hdr->addr3, link_conf->addr, ETH_ALEN);
++			memcpy(hdr->addr2, link_conf->addr, ETH_ALEN);
+ 		}
+ 	}
+ 
+@@ -2253,6 +2297,8 @@
+ 	struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
+ 	struct mt7996_sta_link *msta_link = &msta->deflink;
+ 	struct rate_info *txrate = &msta_link->wcid.rate;
++	u32 tx_failed = 0, tx_retries = 0;
++	unsigned int link_id;
+ 
+ 	if (txrate->legacy || txrate->flags) {
+ 		if (txrate->legacy) {
+@@ -2270,10 +2316,22 @@
+ 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
+ 	}
+ 
+-	sinfo->tx_failed = msta_link->wcid.stats.tx_failed;
++	rcu_read_lock();
++	for (link_id = 0; link_id < ARRAY_SIZE(msta->link); link_id++) {
++		struct mt7996_sta_link *iter = mt7996_sta_link(msta, link_id);
++
++		if (!iter)
++			continue;
++
++		tx_failed += iter->wcid.stats.tx_failed;
++		tx_retries += iter->wcid.stats.tx_retries;
++	}
++	rcu_read_unlock();
++
++	sinfo->tx_failed = tx_failed;
+ 	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_FAILED);
+ 
+-	sinfo->tx_retries = msta_link->wcid.stats.tx_retries;
++	sinfo->tx_retries = tx_retries;
+ 	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_RETRIES);
+ 
+ 	sinfo->ack_signal = (s8)msta_link->ack_signal;

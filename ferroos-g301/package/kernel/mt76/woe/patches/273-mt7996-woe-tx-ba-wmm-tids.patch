@@ -1,0 +1,52 @@
+From: FerroOS <ferroos@zwrt.local>
+Subject: [PATCH] mt7996: provision WOE TX BA for WMM AC_BE/AC_BK/AC_VI TIDs (0, 1, 4, 5)
+
+Hardware WOE direct TX bypasses mac80211 tx_check_aggr(). Previously
+mt7996_count_tx_free() only triggered mt7996_zte_woe_check_tx_ba() for
+TID 0 (AC_BE). Under NPU SQM->WMM QoS (wifi_wmm_qos=1, PPU D-17b),
+bulk/elephant downloads (q5..q7) are DSCP-marked CS1 (TID 1 / AC_BK)
+and streaming flows (q2) are marked CS4 (TID 4 / AC_VI). Because
+unaggregated single-MPDU frames do not emit PPDU TXS, TID 1/4 never
+opened a TX BA session, capping Wi-Fi downloads at ~28 Mbps with
+~800 ms latency once flows crossed elephant_mb.
+
+Prioritize TID 0 first, then round-robin any missing TID among {1, 4, 5}
+(skipping AC_VO TID 6/7 matching mt7996_tx_check_aggr), rate-limited by
+mt7996_zte_woe_check_tx_ba(). Once all four TIDs are aggregated, the
+fast path is a single bitmask check.
+
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -1805,9 +1805,30 @@ mt7996_count_tx_free(struct mt7996_dev *
+ 		struct mt76_wcid *def_wcid = READ_ONCE(wcid->def_wcid) ?: wcid;
+ 
+ 		atomic64_add(hw, &link->woe_free);
+-		/* Direct sends have no host skb to trigger tx_check_aggr(). */
+-		if (!test_bit(0, &def_wcid->ampdu_state))
++		/* Direct sends have no host skb to trigger tx_check_aggr().
++		 * Under NPU SQM->WMM QoS (wifi_wmm_qos=1), bulk/elephant flows
++		 * use AC_BK (TID 1) and streaming uses AC_VI (TID 4/5); without
++		 * TX BA on those TIDs, MT7993 sends single-MPDU frames (~28 Mbps).
++		 */
++		if (!test_bit(0, &def_wcid->ampdu_state)) {
+ 			mt7996_zte_woe_check_tx_ba(dev, def_wcid, 0);
++		} else if (unlikely((READ_ONCE(def_wcid->ampdu_state) &
++				     (BIT(1) | BIT(4) | BIT(5))) !=
++				    (BIT(1) | BIT(4) | BIT(5)))) {
++			static const u8 wmm_tids[] = { 1, 4, 5 };
++			u32 start = (u32)(jiffies / HZ) % ARRAY_SIZE(wmm_tids);
++			unsigned int i;
++
++			for (i = 0; i < ARRAY_SIZE(wmm_tids); i++) {
++				u8 tid = wmm_tids[(start + i) %
++						  ARRAY_SIZE(wmm_tids)];
++
++				if (!test_bit(tid, &def_wcid->ampdu_state)) {
++					mt7996_zte_woe_check_tx_ba(dev, def_wcid, tid);
++					break;
++				}
++			}
++		}
+ 	}
+ 	if (host)
+ 		atomic64_add(host, &link->host_free);

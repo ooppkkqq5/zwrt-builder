@@ -40,14 +40,18 @@ jobs:
         run: |
           git clone --depth 1 --branch v6.5.0 https://github.com/Heroicus/FerroOS.git FerroOS
 
-      - name: Apply ZX279132 fixes (device label + cpufreq seed)
+      - name: Apply ZX279132 fixes (device label + cpufreq seed + mt76 rollback)
         run: |
           cp "$GITHUB_WORKSPACE/ferroos-g301/package/zte/zte-pon-tools/rpcd/home_system.inc" FerroOS/package/zte/zte-pon-tools/rpcd/home_system.inc
           grep -q 'g7615' FerroOS/package/zte/zte-pon-tools/rpcd/home_system.inc
           mkdir -p FerroOS/package/base-files/files/etc/uci-defaults
           cp "$GITHUB_WORKSPACE/ferroos-g301/package/base-files/files/etc/uci-defaults/96-cpufreq-validate-min" FerroOS/package/base-files/files/etc/uci-defaults/96-cpufreq-validate-min
           grep -q 'scaling_available_frequencies' FerroOS/package/base-files/files/etc/uci-defaults/96-cpufreq-validate-min
-          echo "ZX279132 fixes applied OK"
+          rm -rf FerroOS/package/kernel/mt76
+          cp -a "$GITHUB_WORKSPACE/ferroos-g301/package/kernel/mt76" FerroOS/package/kernel/mt76
+          grep -q '39c960c3ada558b4c2e7915772483d3731573d09' FerroOS/package/kernel/mt76/Makefile
+          test $(ls FerroOS/package/kernel/mt76/patches | wc -l) -gt 50
+          echo "ZX279132 fixes + mt76 rollback applied OK"
 
       - name: Feeds update/install
         run: |
