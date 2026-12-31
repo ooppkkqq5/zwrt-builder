@@ -301,7 +301,7 @@ static TYFCA1_2P5G_1GE_PORTS: &[PortSpec] = &[
     },
 ];
 
-static G100_PORTS: &[PortSpec] = &[
+const G100_PORTS: &[PortSpec; 7] = &[
     PortSpec {
         ifname: "pon",
         panel_label: "PON",
@@ -472,6 +472,63 @@ static G7715V5_PORTS: &[PortSpec] = &[
     },
 ];
 
+// LAN1 is the companion 2.5G port. On G100S the four front-panel
+// GE ports follow SMAC0..3, MDIO 0xa..0xd and hardware port IDs 1..4.
+// Do not alter the shared G100P profile.
+static G100S_17N3_PORTS: [PortSpec; 7] = {
+    let mut ports = *G100_PORTS;
+    let mut ge = 0;
+    while ge < 4 {
+        ports[ge + 2].phy_name = G100_PORTS[if ge == 0 { 5 } else { ge + 1 }].phy_name;
+        ports[ge + 2].hw_port_id = (ge + 1) as u8;
+        ge += 1;
+    }
+    ports
+};
+
+/// Resolve effective Ethernet/PON port specs for a board given the live U-Boot
+/// `/chosen/bootargs` `vid=<n>`. Unified `zte,g100s-17n3` boots on both
+/// G100S-17N3 (`vid=14`) and G100P-17N3 (`vid=10`); `vid=10` selects the G100P
+/// GE wiring (`lan5=MDIO0:0xa`, `lan2..4=0xb..0xd`) while keeping `compatible`
+/// as `"zte,g100s-17n3"` for unified OTA/sysupgrade.
+pub const fn ports_for_board_vid(
+    board: &BoardProfile,
+    live_vid: Option<u16>,
+) -> &'static [PortSpec] {
+    if matches!(live_vid, Some(10))
+        && matches!(board.compatible.as_bytes(), b"zte,g100s-17n3")
+    {
+        return G100_PORTS;
+    }
+    board.ports
+}
+
+/// Resolve effective board VID given live `/chosen/bootargs` `vid=<n>`.
+pub const fn effective_board_vid(board: &BoardProfile, live_vid: Option<u16>) -> u16 {
+    if matches!(board.compatible.as_bytes(), b"zte,g100s-17n3") {
+        if let Some(vid @ (10 | 14)) = live_vid {
+            return vid;
+        }
+    }
+    board.board_vid
+}
+
+/// Resolve the SMAC0 (MDIO0 PHY 0x0a) occupant label for G100 boards given live VID.
+pub const fn smac0_owner_for_board_vid(
+    board: &BoardProfile,
+    live_vid: Option<u16>,
+) -> Option<&'static str> {
+    match board.compatible.as_bytes() {
+        b"zte,g100s-17n3" => Some(if matches!(live_vid, Some(10)) {
+            "lan5"
+        } else {
+            "lan2"
+        }),
+        b"zte,g100p-17n3-256m" | b"zte,g100p-17n6" => Some("lan5"),
+        _ => None,
+    }
+}
+
 pub const BOARD_G100S_17N3: BoardProfile = BoardProfile {
     compatible: "zte,g100s-17n3",
     aliases: &["zte,zxen-g100s-17n3", "g100s-17n3"],
@@ -525,7 +582,7 @@ pub const BOARD_G100S_17N3: BoardProfile = BoardProfile {
         throttle_temp_c: 85,
         critical_temp_c: 100,
     },
-    ports: G100_PORTS,
+    ports: &G100S_17N3_PORTS,
     has_usb2: true,
     has_usb3: true,
 };
@@ -1491,6 +1548,19 @@ impl BoardProfile {
 mod tests {
     use super::*;
     use crate::ports::optical_bus_routing;
+
+    #[test]
+    fn n3_ge_hw_ids_match_driver_without_renaming_netdevs() {
+        let ge = [("lan2", 1, "0xa"), ("lan3", 2, "0xb"), ("lan4", 3, "0xc"), ("lan5", 4, "0xd")];
+        for (name, hw, phy) in ge {
+            let port = BOARD_G100S_17N3.port(name).unwrap();
+            assert_eq!(port.hw_port_id, hw);
+            assert!(port.phy_name.ends_with(phy));
+        }
+        assert_eq!(BOARD_G100S_17N3.port("lan1").unwrap().hw_port_id, 57);
+        assert_eq!(BOARD_G100P_17N6.port("lan5").unwrap().hw_port_id, 0);
+        assert_eq!(BOARD_G100P_17N3_256M.port("lan2").unwrap().hw_port_id, 1);
+    }
 
     #[test]
     fn p007_17n6_and_17n3_boards_match_fttr_dts_fields() {

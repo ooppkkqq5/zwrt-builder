@@ -38,7 +38,7 @@ jobs:
 
       - name: Clone FerroOS
         run: |
-          git clone --depth 1 --branch v6.1.5 https://github.com/Heroicus/FerroOS.git FerroOS
+          git clone --depth 1 --branch v6.5.0 https://github.com/Heroicus/FerroOS.git FerroOS
 
       - name: Apply ZX279132 fixes (device label + cpufreq seed)
         run: |
@@ -104,6 +104,7 @@ jobs:
           CONFIG_PACKAGE_shadow-utils=y
           CONFIG_PACKAGE_shadow-vipw=y
           CONFIG_shadow-all=y
+          CONFIG_VERSION_CODE="FerroOS-6.5.0"
           EOF
           make defconfig
           grep -q 'CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615=y' .config || { echo "G7615 DEVICE NOT ENABLED"; exit 1; }

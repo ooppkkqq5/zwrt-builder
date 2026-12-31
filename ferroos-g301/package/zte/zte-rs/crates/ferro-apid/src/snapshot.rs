@@ -910,10 +910,13 @@ impl BoardCapabilities {
             return base;
         }
 
-        // Cross-check `zte-hal` board profile when available
+        // Cross-check `zte-hal` board profile when available (honoring live /chosen/bootargs vid=
+        // on unified 17N3 images so G100P-17N3 vid=10 gets G100P GE port mapping while keeping
+        // compatible="zte,g100s-17n3" intact for unified OTA/sysupgrade).
+        let live_vid = zte_hal::detect_board_vid_from_sysroot(sysroot);
         if let Some(hal) = zte_hal::find_board(&base.compatible) {
             if base.is_zte() {
-                base.board_vid = Some(hal.board_vid);
+                base.board_vid = Some(zte_hal::effective_board_vid(hal, live_vid));
                 base.soc_family = hal.soc.as_str();
                 base.cpu_cores = hal.soc.cpu_cores() as u32;
             }
@@ -934,7 +937,7 @@ impl BoardCapabilities {
                 base.wifi_woe_supported = false;
                 base.wifi_mru_supported = false;
             }
-            base.ports = ports_from_hal(hal.ports);
+            base.ports = ports_from_hal(zte_hal::ports_for_board_vid(hal, live_vid));
         }
 
         // Non-ZTE platforms MUST NEVER run ZTE-only SMAC0/FTTR/Heyang probes
@@ -948,6 +951,12 @@ impl BoardCapabilities {
             "g100s-17n3" | "g100p-17n3-256m" | "g100p-17n6"
         );
         let usb_probe: UsbWanCapabilityReport = probe_usb_wan_offload_with(&fs_ops);
+        let smac0_owner = usb_probe.smac0_occupant_label.as_deref().unwrap_or(match base.board_id.as_str() {
+            "g100s-17n3" if live_vid == Some(10) => "lan5",
+            "g100s-17n3" => "lan2",
+            "g100p-17n3-256m" | "g100p-17n6" => "lan5",
+            _ => "unknown",
+        });
         if !base.has_usb {
             base.usb_wan_d22 = SupportLevel::Unsupported;
             base.usb_wan_d22_status = UsbWanOffload::UnsupportedPlatformTopology.as_str().to_string();
@@ -957,7 +966,7 @@ impl BoardCapabilities {
                 UsbWanOffload::UnsupportedSmac0InUse => {
                     base.usb_wan_d22 = SupportLevel::Unsupported;
                     base.usb_wan_d22_status = usb_probe.status.as_str().to_string();
-                    base.usb_wan_d22_reason = "smac0_occupied_by_lan5".to_string();
+                    base.usb_wan_d22_reason = format!("smac0_occupied_by_{smac0_owner}");
                 }
                 UsbWanOffload::UnsupportedPlatformTopology => {
                     base.usb_wan_d22 = SupportLevel::Unsupported;
@@ -966,7 +975,7 @@ impl BoardCapabilities {
                         base.usb_wan_d22_reason = "zx279132_unsupported_topology".to_string();
                     } else if is_g100 {
                         // On known G100 boards without full ethernet@19000000 DTB fixture, preserve SMAC0 truth
-                        base.usb_wan_d22_reason = "smac0_occupied_by_lan5".to_string();
+                        base.usb_wan_d22_reason = format!("smac0_occupied_by_{smac0_owner}");
                     } else {
                         base.usb_wan_d22_reason = usb_probe.reason;
                     }
@@ -1046,7 +1055,7 @@ impl BoardCapabilities {
             crypto_backend: "bttl_sec",
             usb_wan_d22: SupportLevel::Unsupported,
             usb_wan_d22_status: UsbWanOffload::UnsupportedSmac0InUse.as_str().to_string(),
-            usb_wan_d22_reason: "smac0_occupied_by_lan5".to_string(),
+            usb_wan_d22_reason: "smac0_occupied_by_lan2".to_string(),
             fttr_uni56: SupportLevel::Experimental,
             fttr_vlan_aware_tx: false,
             fttr_live_onu_verified: false,
@@ -1130,7 +1139,7 @@ impl BoardCapabilities {
             has_wifi: true,
             pon_netdev: "pon",
             pon_ifname: "pon",
-            has_sfp_combo: false,
+            has_sfp_combo: true,
             has_usb: true,
             has_fxs: false,
             panel_led_supported: true,
@@ -1197,7 +1206,7 @@ impl BoardCapabilities {
             has_wifi: true,
             pon_netdev: "pon",
             pon_ifname: "pon",
-            has_sfp_combo: false,
+            has_sfp_combo: true,
             has_usb: true,
             has_fxs: false,
             panel_led_supported: false,
@@ -4150,6 +4159,75 @@ mod tests {
                 "expected fail-safe false for {bad_val:?}"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn usb_wan_smac0_owner_follows_n3_device_tree_including_legacy() {
+        assert_eq!(BoardCapabilities::g100s_17n3().usb_wan_d22_reason, "smac0_occupied_by_lan2");
+        assert_eq!(BoardCapabilities::g100p_17n6().usb_wan_d22_reason, "smac0_occupied_by_lan5");
+        let dir = std::env::temp_dir().join(format!("ferro-apid-smac0-{}", std::process::id()));
+        let dt = dir.join("proc/device-tree");
+        let eth = dt.join("soc/ethernet@19000000");
+        let port = eth.join("ge-ports/port@0");
+        fs::create_dir_all(&port).unwrap();
+        fs::write(dt.join("compatible"), b"zte,g100s-17n3\0zte,zx279133\0").unwrap();
+        fs::write(eth.join("zte,direct-multi-port"), b"").unwrap();
+        for label in ["lan2", "lan5"] {
+            fs::write(port.join("label"), format!("{label}\0")).unwrap();
+            let caps = BoardCapabilities::detect(Some(&dir));
+            assert_eq!(caps.usb_wan_d22, SupportLevel::Unsupported);
+            assert_eq!(caps.usb_wan_d22_reason, format!("smac0_occupied_by_{label}"));
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn g100_17n3_dynamic_vid10_vs_vid14_keeps_compatible_and_aligns_ports_vid_smac0() {
+        let dir = std::env::temp_dir().join(format!("ferro-apid-vid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let dt = dir.join("proc/device-tree");
+        let eth = dt.join("soc/ethernet@19000000");
+        fs::create_dir_all(&eth).unwrap();
+        fs::create_dir_all(dt.join("chosen")).unwrap();
+        fs::write(dt.join("compatible"), b"zte,g100s-17n3\0zte,zx279133\0").unwrap();
+        fs::write(eth.join("zte,direct-multi-port"), b"").unwrap();
+        fs::write(eth.join("zte,companion-fttr"), b"").unwrap();
+
+        // Unified 17N3 booted on G100P-17N3 (vid=10)
+        fs::write(dt.join("chosen/bootargs"), b"console=ttyS0 vid=10 patch=9ff70000\0").unwrap();
+        let c10 = BoardCapabilities::detect(Some(&dir));
+        assert_eq!(c10.compatible, "zte,g100s-17n3");
+        assert_eq!(c10.board_id, "g100s-17n3");
+        assert_eq!(c10.board_vid, Some(10));
+        assert_eq!(c10.fttr_matrix.board_vid, Some(10));
+        assert_eq!(c10.usb_wan_d22_reason, "smac0_occupied_by_lan5");
+        assert_eq!(
+            c10.ports.iter().find(|p| p.id == "lan5").unwrap().phy,
+            "ZX279133-GE@MDIO0:0xa"
+        );
+        assert_eq!(
+            c10.ports.iter().find(|p| p.id == "lan2").unwrap().phy,
+            "ZX279133-GE@MDIO0:0xb"
+        );
+
+        // Unified 17N3 booted on G100S-17N3 (vid=14)
+        fs::write(dt.join("chosen/bootargs"), b"console=ttyS0 vid=14 patch=9ff70000\0").unwrap();
+        let c14 = BoardCapabilities::detect(Some(&dir));
+        assert_eq!(c14.compatible, "zte,g100s-17n3");
+        assert_eq!(c14.board_id, "g100s-17n3");
+        assert_eq!(c14.board_vid, Some(14));
+        assert_eq!(c14.fttr_matrix.board_vid, Some(14));
+        assert_eq!(c14.usb_wan_d22_reason, "smac0_occupied_by_lan2");
+        assert_eq!(
+            c14.ports.iter().find(|p| p.id == "lan2").unwrap().phy,
+            "ZX279133-GE@MDIO0:0xa"
+        );
+        assert_eq!(
+            c14.ports.iter().find(|p| p.id == "lan5").unwrap().phy,
+            "ZX279133-GE@MDIO0:0xd"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,4 +1,4 @@
-# FerroOS 6.1.5 Build Defconfig — ZTE ZXHN G7615 (ZX279132 + MT7916 Wi-Fi 6 + Syzygy Dual-UBI)
+# FerroOS 6.2.0 Build Defconfig — ZTE ZXHN G7615 (ZX279132 + MT7916 Wi-Fi 6 + Syzygy Dual-UBI)
 #
 # Target hardware:
 #   - SoC:      ZTE ZX279132 (Quad-core ARM Cortex-A53 @ 1100 MHz safe ceiling)
@@ -64,7 +64,7 @@ CONFIG_PACKAGE_usteer=y
 # CONFIG_PACKAGE_kmod-mt7992-23-firmware is not set
 # CONFIG_PACKAGE_zte-wifi7-runtime is not set
 
-# --- Pure FerroOS 6.1.5 UI & Control Plane (Zero LuCI / Zero iStoreOS / Zero FTTR) ---
+# --- Pure FerroOS 6.2.0 UI & Control Plane (Zero LuCI / Zero iStoreOS / Zero FTTR) ---
 CONFIG_PACKAGE_ferro-base-defaults=y
 CONFIG_PACKAGE_ferro-web=y
 CONFIG_PACKAGE_zte-core=y
@@ -351,15 +351,17 @@ CONFIG_PACKAGE_kmod-geneve=m
 # CONFIG_PACKAGE_kmod-rtw89-8852be is not set
 # CONFIG_PACKAGE_kmod-rtw89-8922ae is not set
 
-# --- FerroOS 6.1.5 Release Version Metadata ---
+# --- FerroOS 6.2.0 Release Version Metadata ---
 CONFIG_IMAGEOPT=y
 CONFIG_VERSIONOPT=y
 CONFIG_VERSION_DIST="FerroOS"
-CONFIG_VERSION_CODE="FerroOS-6.1.5"
+CONFIG_VERSION_CODE="FerroOS-6.5.0"
 CONFIG_VERSION_HOME_URL="https://github.com/Heroicus/ZWRT-G100S-17N3"
 CONFIG_VERSION_BUG_URL="https://github.com/Heroicus/ZWRT-G100S-17N3/issues"
 # CONFIG_VERSION_FILENAMES is not set
 # CONFIG_VERSION_CODE_FILENAMES is not set
+
+# --- shadow password suite (missing in upstream zx279132 defconfig) ---
 CONFIG_PACKAGE_shadow=y
 CONFIG_PACKAGE_shadow-chage=y
 CONFIG_PACKAGE_shadow-chfn=y

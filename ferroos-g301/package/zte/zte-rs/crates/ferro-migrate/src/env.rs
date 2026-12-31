@@ -214,6 +214,11 @@ impl Env {
         self.dt_compatibles().into_iter().next().unwrap_or_default()
     }
 
+    /// Return the live bootloader `vid=<n>` from `/chosen/bootargs`, if present.
+    pub fn chosen_bootargs_vid(&self) -> Option<u16> {
+        zte_sys::sysfs::read_chosen_bootargs_vid(Some(&self.root))
+    }
+
     pub fn is_g100_board(&self) -> bool {
         let board = self.board_name();
         if G100_BOARDS.contains(&board.as_str()) {
@@ -284,15 +289,12 @@ impl Env {
         }
     }
 
-    /// Default CPUFreq floor in kHz (`400000` on Realtek Taurus, `500000` on ZX279132,
-    /// `688128` on ZX279133).
+    /// Default CPUFreq floor in kHz (`400000` on Realtek Taurus, `500000` on ZX279132/ZX279133).
     pub fn cpu_default_min_khz(&self) -> &'static str {
         if self.is_taurus_board() {
             "400000"
-        } else if self.is_zx279132_board() {
-            "500000"
         } else {
-            "688128"
+            "500000"
         }
     }
 
