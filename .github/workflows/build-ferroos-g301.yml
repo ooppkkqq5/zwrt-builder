@@ -45,6 +45,7 @@ jobs:
           cp -a "$GITHUB_WORKSPACE/ferroos-g301/." FerroOS/
           cd FerroOS
           test -f target/linux/zte/files/arch/arm64/boot/dts/zte/zx279132-zte-g301.dts
+          test -f package/base-files/files/etc/uci-defaults/96-cpufreq-validate-min
           grep -q 'BoardProfile' package/zte/zte-rs/crates/zte-hal/src/boards.rs
           grep -q 'BOARD_G301' package/zte/zte-rs/crates/zte-hal/src/boards.rs
           grep -q 'zte_g301' target/linux/zte/image/pon-onus.mk

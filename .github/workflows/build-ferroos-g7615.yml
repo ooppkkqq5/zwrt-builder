@@ -40,11 +40,14 @@ jobs:
         run: |
           git clone --depth 1 --branch v6.1.5 https://github.com/Heroicus/FerroOS.git FerroOS
 
-      - name: Apply device model label fix
+      - name: Apply ZX279132 fixes (device label + cpufreq seed)
         run: |
           cp "$GITHUB_WORKSPACE/ferroos-g301/package/zte/zte-pon-tools/rpcd/home_system.inc" FerroOS/package/zte/zte-pon-tools/rpcd/home_system.inc
           grep -q 'g7615' FerroOS/package/zte/zte-pon-tools/rpcd/home_system.inc
-          echo "home_system.inc label fix applied OK"
+          mkdir -p FerroOS/package/base-files/files/etc/uci-defaults
+          cp "$GITHUB_WORKSPACE/ferroos-g301/package/base-files/files/etc/uci-defaults/96-cpufreq-validate-min" FerroOS/package/base-files/files/etc/uci-defaults/96-cpufreq-validate-min
+          grep -q 'scaling_available_frequencies' FerroOS/package/base-files/files/etc/uci-defaults/96-cpufreq-validate-min
+          echo "ZX279132 fixes applied OK"
 
       - name: Feeds update/install
         run: |
