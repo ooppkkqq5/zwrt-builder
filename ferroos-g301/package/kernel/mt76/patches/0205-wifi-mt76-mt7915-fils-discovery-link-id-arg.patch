@@ -4,13 +4,12 @@ Subject: [PATCH] wifi: mt76: mt7915: adapt FILS discovery template getters to li
 backports 7.2 added a link_id argument to ieee80211_get_fils_discovery_tmpl()
 and ieee80211_get_unsol_bcast_probe_resp_tmpl(). Pass 0 (deflink), matching
 upstream mt76 8ff5a5a1. Build-compat shim for the 39c960c3 snapshot.
+Hunk bounded to lines 1993-2003 (shorter leading context) to apply cleanly
+under GNU patch against the post-ZTE-patches tree.
 
 --- a/mt7915/mcu.c
 +++ b/mt7915/mcu.c
-@@ -1982,11 +1982,11 @@
- 	bcn = (struct bss_info_bcn *)tlv;
- 	bcn->enable = true;
- 
+@@ -1993,11 +1993,11 @@
  	if (changed & BSS_CHANGED_FILS_DISCOVERY) {
  		interval = vif->bss_conf.fils_discovery.max_interval;
 -		skb = ieee80211_get_fils_discovery_tmpl(hw, vif);
@@ -21,3 +20,6 @@ upstream mt76 8ff5a5a1. Build-compat shim for the 39c960c3 snapshot.
 -		skb = ieee80211_get_unsol_bcast_probe_resp_tmpl(hw, vif);
 +		skb = ieee80211_get_unsol_bcast_probe_resp_tmpl(hw, vif, 0);
  	}
+ 
+ 	if (!skb) {
+ 		dev_kfree_skb(rskb);
